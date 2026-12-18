@@ -1,6 +1,6 @@
 [project]
 name = "pybekks"
-version = "0.1.1"
+version = "0.2.0"
 description = "Native Python implementation of multivariate BEKK-GARCH models with a C++20/Eigen core"
 readme = "README.md"
 license = { text = "MIT" }
