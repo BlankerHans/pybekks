@@ -1,0 +1,15 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+*.so
+*.pyd
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Local vendored headers (fetched automatically by CMake if absent)
+third_party/eigen/

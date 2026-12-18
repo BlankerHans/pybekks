@@ -1,0 +1,392 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Sequence
+
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
+
+from pybekks import _core
+from pybekks.analysis import (
+    BacktestResult,
+    ForecastResult,
+    PortmanteauResult,
+    SimulationResult,
+    VaRDistribution,
+    VaRResult,
+    VIRFResult,
+    backtest_bekk,
+    compute_var,
+    forecast_bekk,
+    portmanteau_test,
+    simulate_bekk,
+    virf_bekk,
+)
+from pybekks.spec import BEKKSpec
+from pybekks.starting_values import default_starting_values, simple_starting_values
+
+
+def _extract_array_and_names(data: ArrayLike) -> tuple[NDArray[np.float64], tuple[str, ...]]:
+    names: tuple[str, ...] | None = None
+    if hasattr(data, "columns"):
+        cols = getattr(data, "columns")
+        names = tuple(str(c) for c in cols)
+
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim != 2:
+        raise ValueError(f"Expected a 2D array of shape (T, N), got shape {arr.shape}.")
+    if arr.shape[0] < 2:
+        raise ValueError("Data must contain at least 2 observations (rows).")
+    if arr.shape[1] < 2:
+        raise ValueError("Data must contain at least 2 series (columns).")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError("Data contains NaN or infinite values.")
+
+    if names is None:
+        names = tuple(f"y{i + 1}" for i in range(arr.shape[1]))
+
+    return np.ascontiguousarray(arr, dtype=np.float64), names
+
+
+def _format_matrix(title: str, mat: NDArray[np.float64], names: Sequence[str]) -> str:
+    col_w = max(10, *(len(n) + 2 for n in names))
+    header = f"{'':>{col_w}}" + "".join(f"{n:>{col_w}}" for n in names)
+    lines = [title, header]
+    for name, row in zip(names, mat):
+        row_str = "".join(f"{val:>{col_w}.4f}" for val in row)
+        lines.append(f"{name:>{col_w}}{row_str}")
+    return "\n".join(lines)
+
+
+@dataclass
+class BEKKResult:
+    """Estimation result for any fitted BEKK(1,1) model."""
+
+    spec: BEKKSpec
+    series_names: tuple[str, ...]
+    data: NDArray[np.float64]
+    signs: NDArray[np.float64]
+    expected_indicator: float
+    C: NDArray[np.float64]
+    A: NDArray[np.float64]
+    B: NDArray[np.float64] | None
+    G: NDArray[np.float64]
+    C_se: NDArray[np.float64]
+    A_se: NDArray[np.float64]
+    B_se: NDArray[np.float64] | None
+    G_se: NDArray[np.float64]
+    C_t: NDArray[np.float64]
+    A_t: NDArray[np.float64]
+    B_t: NDArray[np.float64] | None
+    G_t: NDArray[np.float64]
+    theta: NDArray[np.float64]
+    se: NDArray[np.float64]
+    t_values: NDArray[np.float64]
+    vcov: NDArray[np.float64]
+    qml_se: bool
+    log_likelihood: float
+    aic: float
+    bic: float
+    n_obs: int
+    n_series: int
+    n_params: int
+    n_iter: int
+    converged: bool
+    valid: bool
+    likelihood_history: NDArray[np.float64]
+    H_t: NDArray[np.float64]
+    residuals: NDArray[np.float64]
+
+    @property
+    def conditional_volatility(self) -> NDArray[np.float64]:
+        """Conditional standard deviations of shape (T, N)."""
+        diag = np.diagonal(self.H_t, axis1=1, axis2=2)
+        return np.sqrt(np.maximum(diag, 0.0))
+
+    @property
+    def conditional_correlations(self) -> NDArray[np.float64]:
+        """Conditional correlation matrices of shape (T, N, N)."""
+        vol = self.conditional_volatility
+        denom = vol[:, :, None] * vol[:, None, :]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            corr = np.where(denom > 0.0, self.H_t / denom, 0.0)
+        return corr
+
+    def forecast(self, horizon: int = 1, ci: float = 0.95) -> ForecastResult:
+        """Forecast conditional covariances and volatilities ``horizon`` steps ahead."""
+        return forecast_bekk(self, horizon=horizon, ci=ci)
+
+    predict = forecast
+
+    def simulate(self, n_obs: int = 1000, seed: int = 42) -> SimulationResult:
+        """Simulate synthetic returns and covariances from this fitted model."""
+        return simulate_bekk(
+            self.spec,
+            self.theta,
+            n_obs=n_obs,
+            n_series=self.n_series,
+            expected_signs=self.expected_indicator if self.spec.asymmetric else None,
+            seed=seed,
+        )
+
+    def virf(
+        self,
+        time: int = 0,
+        q: float = 0.05,
+        index_series: int = 0,
+        horizon: int = 10,
+        ci: float = 0.90,
+        time_shock: bool = False,
+    ) -> VIRFResult:
+        """Compute Volatility Impulse Response Functions (Hafner & Herwartz, 2006)."""
+        return virf_bekk(
+            self,
+            time=time,
+            q=q,
+            index_series=index_series,
+            horizon=horizon,
+            ci=ci,
+            time_shock=time_shock,
+        )
+
+    def var(
+        self,
+        p: float = 0.99,
+        portfolio_weights: ArrayLike | None = None,
+        distribution: VaRDistribution = "empirical",
+    ) -> VaRResult:
+        """Compute in-sample Value-at-Risk (univariate or portfolio)."""
+        return compute_var(
+            H_t=self.H_t,
+            data=self.data,
+            residuals=self.residuals,
+            H_t_in_sample=self.H_t,
+            series_names=self.series_names,
+            p=p,
+            portfolio_weights=portfolio_weights,
+            distribution=distribution,
+        )
+
+    def backtest(
+        self,
+        window_length: int = 1000,
+        p: float = 0.99,
+        portfolio_weights: ArrayLike | None = None,
+        horizon: int = 1,
+        distribution: VaRDistribution = "empirical",
+        max_workers: int = 1,
+        max_iter: int = 50,
+        crit: float = 1e-9,
+    ) -> BacktestResult:
+        """Run a rolling-window VaR backtest with Kupiec and Christoffersen tests."""
+        return backtest_bekk(
+            self,
+            window_length=window_length,
+            p=p,
+            portfolio_weights=portfolio_weights,
+            horizon=horizon,
+            distribution=distribution,
+            max_workers=max_workers,
+            max_iter=max_iter,
+            crit=crit,
+        )
+
+    def portmanteau_test(self, lags: int = 5) -> PortmanteauResult:
+        """Hosking (1980) multivariate Portmanteau diagnostic test on residuals."""
+        return portmanteau_test(self, lags=lags)
+
+    def summary(self) -> str:
+        """Return a formatted econometrics summary table."""
+        sep = "=" * 68
+        sym_label = "asymmetric" if self.spec.asymmetric else "symmetric"
+        se_label = "QML Sandwich (exact Hessian)" if self.qml_se else "BHHH (OPG)"
+        lines = [
+            sep,
+            f"BEKK(1,1) Estimation Summary ({self.spec.model_type.upper()}, {sym_label})",
+            sep,
+            f"Observations (T):   {self.n_obs}",
+            f"Series (N):         {self.n_series} ({', '.join(self.series_names)})",
+            f"Parameters (p):     {self.n_params}",
+            f"Standard Errors:    {se_label}",
+            f"Log-Likelihood:     {self.log_likelihood:.4f}",
+            f"AIC:                {self.aic:.4f}",
+            f"BIC:                {self.bic:.4f}",
+            f"Iterations:         {self.n_iter} (converged={self.converged})",
+            f"Stationary & Valid: {self.valid}",
+            "-" * 68,
+            _format_matrix("C (lower-triangular):", self.C, self.series_names),
+        ]
+
+        if self.spec.model_type == "sbekk":
+            nc = self.n_series * (self.n_series + 1) // 2
+            lines.append("")
+            lines.append("Scalar parameters:")
+            if self.spec.asymmetric:
+                names_s = ("a (ARCH)", "b (Asym)", "g (GARCH)")
+                vals_s = self.theta[nc : nc + 3]
+                ses_s = self.se[nc : nc + 3]
+                ts_s = self.t_values[nc : nc + 3]
+            else:
+                names_s = ("a (ARCH)", "g (GARCH)")
+                vals_s = self.theta[nc : nc + 2]
+                ses_s = self.se[nc : nc + 2]
+                ts_s = self.t_values[nc : nc + 2]
+            lines.append(f"  {'Param':<12} {'Estimate':>10} {'Std.Err':>10} {'t-stat':>10}")
+            for nm, v, s, t in zip(names_s, vals_s, ses_s, ts_s):
+                lines.append(f"  {nm:<12} {v:>10.4f} {s:>10.4f} {t:>10.2f}")
+        else:
+            lines.extend(["", _format_matrix("A (ARCH):", self.A, self.series_names)])
+            if self.B is not None:
+                lines.extend(["", _format_matrix("B (Asymmetry):", self.B, self.series_names)])
+            lines.extend(["", _format_matrix("G (GARCH):", self.G, self.series_names)])
+
+        lines.append(sep)
+        return "\n".join(lines)
+
+    def __str__(self) -> str:
+        return self.summary()
+
+
+class BEKKModel:
+    """Multivariate BEKK(1,1) conditional volatility model.
+
+    Supports Full (``"bekk"``), Diagonal (``"dbekk"``), and Scalar (``"sbekk"``)
+    models in both symmetric and asymmetric variants.
+    """
+
+    def __init__(self, data: ArrayLike, spec: BEKKSpec | None = None) -> None:
+        self.data, self.series_names = _extract_array_and_names(data)
+        self.spec = spec if spec is not None else BEKKSpec()
+
+    def _resolve_starting_values(self) -> NDArray[np.float64]:
+        init = self.spec.init_values
+        if init is None or init == "grid":
+            return default_starting_values(self.data, self.spec)
+        if init == "simple":
+            return simple_starting_values(self.data, self.spec)
+        theta = np.asarray(init, dtype=np.float64).ravel()
+        expected = _core.num_params(self.spec.cpp_model_type, self.spec.asymmetric, self.data.shape[1])
+        if theta.shape != (expected,):
+            raise ValueError(f"Expected init_values of length {expected}, got shape {theta.shape}.")
+        return np.ascontiguousarray(theta, dtype=np.float64)
+
+    def fit(
+        self,
+        *,
+        qml_se: bool = False,
+        max_iter: int = 50,
+        crit: float = 1e-9,
+        legacy_t0_c_deriv: bool = False,
+    ) -> BEKKResult:
+        """Estimate the BEKK(1,1) model using the BHHH algorithm.
+
+        Parameters
+        ----------
+        qml_se : bool, default=False
+            If ``True``, computes robust QML sandwich standard errors using the
+            exact analytical Hessian ``H^{-1} (S^T S) H^{-1}``. Otherwise uses BHHH
+            outer-product-of-gradients standard errors ``(S^T S)^{-1}``.
+        max_iter : int, default=50
+            Maximum number of BHHH iterations.
+        crit : float, default=1e-9
+            Relative log-likelihood improvement stopping threshold.
+        legacy_t0_c_deriv : bool, default=False
+            Replicates R ``BEKKs``'s non-zero ``dH/dC`` at ``t=0`` for exact comparison.
+        """
+        n_obs, n_series = self.data.shape
+        signs = self.spec.resolve_signs(n_series)
+        exp_ind = float(_core.expected_indicator(self.data, signs)) if self.spec.asymmetric else 0.0
+        theta_init = self._resolve_starting_values()
+
+        bhh = _core.bhh(
+            self.data,
+            theta_init,
+            self.spec.cpp_model_type,
+            self.spec.asymmetric,
+            signs,
+            max_iter=max_iter,
+            crit=crit,
+            qml_se=qml_se,
+            legacy_t0_c_deriv=legacy_t0_c_deriv,
+        )
+
+        theta = np.asarray(bhh.theta, dtype=np.float64)
+        se = np.asarray(bhh.se, dtype=np.float64)
+        t_values = np.asarray(bhh.t_values, dtype=np.float64)
+        vcov = np.asarray(bhh.vcov, dtype=np.float64)
+
+        mats = _core.unpack_theta(theta, n_series, self.spec.cpp_model_type, self.spec.asymmetric)
+        se_mats = _core.unpack_theta(se, n_series, self.spec.cpp_model_type, self.spec.asymmetric)
+        t_mats = _core.unpack_theta(t_values, n_series, self.spec.cpp_model_type, self.spec.asymmetric)
+
+        C = np.asarray(mats.C, dtype=np.float64)
+        A = np.asarray(mats.A, dtype=np.float64)
+        B = np.asarray(mats.B, dtype=np.float64) if self.spec.asymmetric else None
+        G = np.asarray(mats.G, dtype=np.float64)
+
+        filt = _core.filter(self.data, theta, self.spec.cpp_model_type, self.spec.asymmetric, signs)
+        H_t = np.asarray(filt.H_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
+        residuals = np.asarray(filt.residuals, dtype=np.float64)
+
+        n_params = int(theta.size)
+        ll = float(bhh.log_likelihood)
+        aic = 2.0 * n_params - 2.0 * ll
+        bic = np.log(n_obs) * n_params - 2.0 * ll
+        valid = bool(
+            _core.valid_model(theta, n_series, self.spec.cpp_model_type, self.spec.asymmetric, exp_ind)
+        )
+
+        return BEKKResult(
+            spec=self.spec,
+            series_names=self.series_names,
+            data=self.data,
+            signs=signs,
+            expected_indicator=exp_ind,
+            C=C,
+            A=A,
+            B=B,
+            G=G,
+            C_se=np.asarray(se_mats.C, dtype=np.float64),
+            A_se=np.asarray(se_mats.A, dtype=np.float64),
+            B_se=np.asarray(se_mats.B, dtype=np.float64) if self.spec.asymmetric else None,
+            G_se=np.asarray(se_mats.G, dtype=np.float64),
+            C_t=np.asarray(t_mats.C, dtype=np.float64),
+            A_t=np.asarray(t_mats.A, dtype=np.float64),
+            B_t=np.asarray(t_mats.B, dtype=np.float64) if self.spec.asymmetric else None,
+            G_t=np.asarray(t_mats.G, dtype=np.float64),
+            theta=theta,
+            se=se,
+            t_values=t_values,
+            vcov=vcov,
+            qml_se=qml_se,
+            log_likelihood=ll,
+            aic=float(aic),
+            bic=float(bic),
+            n_obs=n_obs,
+            n_series=n_series,
+            n_params=n_params,
+            n_iter=int(bhh.n_iter),
+            converged=bool(bhh.converged),
+            valid=valid,
+            likelihood_history=np.asarray(bhh.likelihood_history, dtype=np.float64),
+            H_t=H_t,
+            residuals=residuals,
+        )
+
+
+def bekk_fit(
+    data: ArrayLike,
+    spec: BEKKSpec | None = None,
+    *,
+    qml_se: bool = False,
+    max_iter: int = 50,
+    crit: float = 1e-9,
+    legacy_t0_c_deriv: bool = False,
+) -> BEKKResult:
+    """Functional convenience wrapper around ``BEKKModel(data, spec).fit(...)``."""
+    return BEKKModel(data, spec=spec).fit(
+        qml_se=qml_se,
+        max_iter=max_iter,
+        crit=crit,
+        legacy_t0_c_deriv=legacy_t0_c_deriv,
+    )
