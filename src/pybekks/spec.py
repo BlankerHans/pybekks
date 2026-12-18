@@ -63,6 +63,8 @@ class BEKKSpec:
             s = np.asarray(self.signs, dtype=np.float64)
             if s.ndim != 1:
                 raise ValueError("signs must be a 1D vector of length N.")
+            if not np.all((s == -1.0) | (s == 1.0)):
+                raise ValueError("All elements of signs must be either -1 or +1.")
 
     @property
     def cpp_model_type(self) -> _core.ModelType:

@@ -359,3 +359,83 @@ def test_backtest_multithreaded_and_portmanteau(stocks_bonds: np.ndarray) -> Non
     assert pm.statistic > 0.0
     assert pm.df == 5 * 3 * 3
     assert 0.0 <= pm.pvalue <= 1.0
+
+
+# ---------------------------------------------------------------------------
+# 5. Regression tests for audit fixes (v0.1.1)
+# ---------------------------------------------------------------------------
+
+
+def test_high_dim_fallback_and_no_false_convergence() -> None:
+    # Previously N=10 default grid starting values had spectral radius >= 1 and
+    # falsely reported converged=True with log_likelihood=-1e25.
+    x = np.random.default_rng(42).standard_normal((300, 10))
+    res = bekk_fit(x, BEKKSpec("dbekk", asymmetric=False), max_iter=10)
+    assert res.valid is True
+    assert res.log_likelihood > -1e24
+
+    # Full BEKK on N=10 also falls back to stationary starting values
+    res_full = bekk_fit(x, BEKKSpec("bekk", asymmetric=False), max_iter=2)
+    assert res_full.valid is True
+    assert res_full.log_likelihood > -1e24
+
+    # Explicitly invalid NumPy init_values must NEVER report converged=True
+    x2 = np.random.default_rng(7).standard_normal((200, 2))
+    bad_theta = np.array([0.1, 0.0, 0.1, 0.5, 0.0, 0.0, 0.5, 0.99, 0.0, 0.0, 0.99])
+    with pytest.warns(UserWarning, match="violate stationarity"):
+        res_bad = bekk_fit(x2, BEKKSpec("bekk", init_values=bad_theta), max_iter=5)
+    assert res_bad.valid is False
+    assert res_bad.converged is False
+    assert res_bad.n_iter == 0
+
+
+def test_custom_numpy_init_values_and_signs_validation(stocks_bonds: np.ndarray) -> None:
+    # Valid custom NumPy array init_values must work without ValueError
+    th_init = np.array([0.06, -0.02, 0.20, 0.22, 0.22, 0.94, 0.94])
+    res = bekk_fit(stocks_bonds, BEKKSpec("dbekk", init_values=th_init), max_iter=20)
+    assert res.valid is True
+    assert round(res.log_likelihood) == -7388
+
+    # Invalid signs values outside {-1, +1} must be rejected
+    with pytest.raises(ValueError, match="-1 or \\+1"):
+        BEKKSpec("bekk", asymmetric=True, signs=[0, -1])
+    with pytest.raises(ValueError, match="-1 or \\+1"):
+        BEKKSpec("bekk", asymmetric=True, signs=[2.0, -1.0])
+
+
+def test_virf_time_shock_exact_decomposition_consistency(stocks_bonds: np.ndarray) -> None:
+    res = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=False))
+    t_idx = 250
+    v = res.virf(time=t_idx, horizon=5, time_shock=True)
+
+    # Exact theoretical horizon-1 VIRF for realized shock r_t:
+    # V_1 = A^T (r_t r_t^T - H_t) A
+    r_t = stocks_bonds[t_idx]
+    H_t = res.H_t[t_idx]
+    V_1_expected = res.A.T @ (np.outer(r_t, r_t) - H_t) @ res.A
+    vech_expected = np.array([V_1_expected[0, 0], V_1_expected[1, 0], V_1_expected[1, 1]])
+    np.testing.assert_allclose(v.virf[0], vech_expected, rtol=1e-12, atol=1e-12)
+
+
+def test_var_univariate_matches_single_asset_portfolio(stocks_bonds: np.ndarray) -> None:
+    res = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=False))
+    for dist in ("normal", "empirical", "t"):
+        v_uni = res.var(p=0.99, distribution=dist)
+        v_p0 = res.var(p=0.99, portfolio_weights=[1.0, 0.0], distribution=dist)
+        v_p1 = res.var(p=0.99, portfolio_weights=[0.0, 1.0], distribution=dist)
+        np.testing.assert_allclose(v_uni.var[:, 0], v_p0.var, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(v_uni.var[:, 1], v_p1.var, rtol=1e-12, atol=1e-12)
+
+
+def test_forecast_refiltered_ci_and_compute_ci_flag(stocks_bonds: np.ndarray) -> None:
+    res = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=False), qml_se=True)
+    fc = res.forecast(horizon=1, ci=0.95, compute_ci=True)
+    assert fc.volatility_lower is not None and fc.volatility_upper is not None
+    # With H_T re-filtering, 1-step-ahead half-width reflects total parameter uncertainty
+    half_width_0 = float(fc.volatility[0, 0] - fc.volatility_lower[0, 0])
+    assert half_width_0 > 0.002
+
+    fc_fast = res.forecast(horizon=5, compute_ci=False)
+    assert fc_fast.volatility_lower is None
+    assert fc_fast.H_t.shape == (5, 2, 2)
+

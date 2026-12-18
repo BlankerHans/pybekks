@@ -1,6 +1,6 @@
 [project]
 name = "pybekks"
-version = "0.1.0"
+version = "0.1.1"
 description = "Native Python implementation of multivariate BEKK-GARCH models with a C++20/Eigen core"
 readme = "README.md"
 license = { text = "MIT" }
@@ -76,9 +76,9 @@ test-command = "pytest {project}/tests"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64", "x86_64"]
-environment = { MACOSX_DEPLOYMENT_TARGET = "10.14" }
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
 
 [tool.cibuildwheel.linux]
-archs = ["x86_64", "aarch64"]
+archs = ["auto"]
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"

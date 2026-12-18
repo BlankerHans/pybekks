@@ -117,7 +117,7 @@ All 6 models are verified against the reference datasets (`StocksBonds` 6,073 ×
 ### Key Algorithmic Improvements over R's `BEKKs`
 
 - **Cholesky-based likelihood & triangular residual solves:** Avoids redundant matrix inversions, determinant overflow/underflow, and accidental SVD fallbacks on lower-triangular Cholesky factors.
-- **O(N³) score updates & matrix-vector trace evaluation:** Hoists constant derivatives out of the time loop and avoids O(N⁶) dense Kronecker multiplications.
+- **Fast analytical score evaluation:** Hoists constant derivatives out of the time loop, assembles symmetrized Kronecker forcing blocks in O(N³) (avoiding O(N⁶) dense duplication/elimination products), and computes scores via single matrix-vector products.
 - **Exact analytical Hessian:** Derived directly in N × N matrix form for all 6 models (fixing copy-paste, shift, and Kronecker-transpose bugs in `BEKKs`'s `hesse_*` routines).
 - **Delta-method forecast confidence bands:** Uses the full parameter covariance matrix (`vcov`) instead of naive corner perturbations θ ± z · se that can violate covariance stationarity on high-persistence series.
 - **Corrected diagnostics:** Implements proper Hosking (1980) finite-sample scaling and single χ² p-value evaluation, plus unit-variance standardized portfolio residuals for portfolio VaR.

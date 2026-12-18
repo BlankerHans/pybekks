@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
@@ -113,13 +114,20 @@ class ForecastResult:
         )
 
 
-def forecast_bekk(result: BEKKResult, horizon: int = 1, ci: float = 0.95) -> ForecastResult:
+def forecast_bekk(
+    result: BEKKResult,
+    horizon: int = 1,
+    ci: float = 0.95,
+    *,
+    compute_ci: bool = True,
+) -> ForecastResult:
     """Forecast conditional covariances, volatilities, and correlations ``horizon`` steps ahead.
 
     Uses exact recursive conditional expectations ``E_T[H_{T+h}]`` and computes
     two-sided confidence bands via the delta method using the full parameter
-    covariance matrix ``result.vcov`` (properly accounting for parameter
-    correlations, e.g. between ARCH and GARCH estimates).
+    covariance matrix ``result.vcov``, re-filtering ``H_T(theta)`` for each
+    finite-difference perturbation so total parameter estimation uncertainty
+    (including filtering sensitivity) is captured.
     """
     if horizon < 1:
         raise ValueError("horizon must be >= 1.")
@@ -139,8 +147,25 @@ def forecast_bekk(result: BEKKResult, horizon: int = 1, ci: float = 0.95) -> For
     )
     vol, corr = _cov_to_vol_and_corr(H_fc)
 
+    if not compute_ci:
+        return ForecastResult(
+            H_t=H_fc,
+            volatility=vol,
+            correlations=corr,
+            H_t_lower=None,
+            H_t_upper=None,
+            volatility_lower=None,
+            volatility_upper=None,
+            horizon=horizon,
+            ci=ci,
+            series_names=result.series_names,
+            _fit_result=result,
+        )
+
     # Delta-method confidence bands using full parameter vcov (BHHH or QML sandwich)
+    # Re-filter H_T(theta +/- step) so dH_T / dtheta is properly accounted for.
     p = result.theta.size
+    n = result.n_series
     eps = 1e-6
     jac_H = np.empty((H_fc.size, p), dtype=np.float64)
     jac_vol = np.empty((vol.size, p), dtype=np.float64)
@@ -150,12 +175,16 @@ def forecast_bekk(result: BEKKResult, horizon: int = 1, ci: float = 0.95) -> For
         h_k = eps * max(1.0, abs(float(result.theta[k])))
         step[k] = h_k
 
-        H_p = _forecast_path(
-            H_last, r_last, result.theta + step, result.spec, result.signs, result.expected_indicator, horizon
-        )
-        H_m = _forecast_path(
-            H_last, r_last, result.theta - step, result.spec, result.signs, result.expected_indicator, horizon
-        )
+        th_p = result.theta + step
+        th_m = result.theta - step
+
+        filt_p = _core.filter(result.data, th_p, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
+        filt_m = _core.filter(result.data, th_m, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
+        H_last_p = np.asarray(filt_p.H_flat[-1], dtype=np.float64).reshape(n, n)
+        H_last_m = np.asarray(filt_m.H_flat[-1], dtype=np.float64).reshape(n, n)
+
+        H_p = _forecast_path(H_last_p, r_last, th_p, result.spec, result.signs, result.expected_indicator, horizon)
+        H_m = _forecast_path(H_last_m, r_last, th_m, result.spec, result.signs, result.expected_indicator, horizon)
         vol_p, _ = _cov_to_vol_and_corr(H_p)
         vol_m, _ = _cov_to_vol_and_corr(H_m)
 
@@ -250,6 +279,17 @@ class VIRFResult:
     ci: float
 
 
+def _symmetric_inv_sqrt_residuals(
+    data: NDArray[np.float64], H_t: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Compute order-invariant standardized residuals xi_t = H_t^{-1/2} r_t via symmetric eigendecomposition."""
+    evals, evecs = np.linalg.eigh(H_t)  # (T, N), (T, N, N)
+    inv_sqrt_evals = 1.0 / np.sqrt(np.maximum(evals, 1e-18))
+    # H_t^{-1/2} r_t = Q diag(lambda^{-1/2}) Q^T r_t
+    proj = np.einsum("tji,tj->ti", evecs, data)
+    return np.einsum("tij,tj->ti", evecs, inv_sqrt_evals * proj)
+
+
 def virf_bekk(
     result: BEKKResult,
     time: int = 0,
@@ -260,6 +300,11 @@ def virf_bekk(
     time_shock: bool = False,
 ) -> VIRFResult:
     """Compute Volatility Impulse Response Functions (VIRF) with delta-method confidence bands.
+
+    Uses the symmetric matrix square root ``H_t^{1/2}`` consistently for both
+    residual standardization ``xi_t = H_t^{-1/2} r_t`` and shock propagation
+    (Hafner & Herwartz, 2006), ensuring order invariance and exact recovery of
+    ``r_t r_t^T - H_t`` when ``time_shock=True``.
 
     Parameters
     ----------
@@ -276,7 +321,7 @@ def virf_bekk(
     ci : float, default=0.90
         Two-sided confidence level in ``(0, 1)``.
     time_shock : bool, default=False
-        If ``True``, uses the realized standardized residual vector ``e_t[time]`` as the shock.
+        If ``True``, uses the realized symmetric-root standardized residual ``H_t^{-1/2} r_t`` at ``time``.
     """
     if result.spec.asymmetric:
         raise NotImplementedError("VIRFs are currently implemented only for symmetric BEKK models.")
@@ -293,10 +338,13 @@ def virf_bekk(
     H_t0 = result.H_t[time]
 
     if time_shock:
-        shock = np.asarray(result.residuals[time], dtype=np.float64).copy()
+        evals, evecs = np.linalg.eigh(H_t0)
+        inv_sqrt = evecs @ np.diag(1.0 / np.sqrt(np.maximum(evals, 1e-18))) @ evecs.T
+        shock = inv_sqrt @ result.data[time]
     else:
+        sym_resid = _symmetric_inv_sqrt_residuals(result.data, result.H_t)
         shock = np.zeros(n, dtype=np.float64)
-        shock[index_series] = float(np.quantile(result.residuals[:, index_series], q))
+        shock[index_series] = float(np.quantile(sym_resid[:, index_series], q))
 
     virf_mat = np.asarray(
         _core.virf_symmetric(H_t0, result.theta, shock, horizon, result.spec.cpp_model_type),
@@ -395,13 +443,18 @@ def compute_var(
     n = H_t.shape[1]
 
     if portfolio_weights is None:
+        # Marginal standardized returns z_{t,j} = r_{t,j} / sqrt(H_{t,jj}),
+        # consistent with single-asset portfolio VaR (e.g. portfolio_weights=[0, 1]).
+        vol_in = np.sqrt(np.maximum(np.diagonal(H_t_in_sample, axis1=1, axis2=2), 1e-18))
+        z_marginal = data / vol_in
+
         if distribution == "normal":
             qtls = np.full(n, float(stats.norm.ppf(alpha_tail)), dtype=np.float64)
         elif distribution == "empirical":
-            qtls = np.quantile(residuals, alpha_tail, axis=0)
+            qtls = np.quantile(z_marginal, alpha_tail, axis=0)
         else:
             qtls = np.array(
-                [_student_t_unit_quantile(residuals[:, j], alpha_tail) for j in range(n)],
+                [_student_t_unit_quantile(z_marginal[:, j], alpha_tail) for j in range(n)],
                 dtype=np.float64,
             )
         vol = np.sqrt(np.maximum(np.diagonal(H_t, axis1=1, axis2=2), 0.0))
@@ -579,19 +632,31 @@ def backtest_bekk(
 
     starts = list(range(0, n_out, horizon))
 
-    def _run_step(offset: int) -> NDArray[np.float64]:
+    def _run_step(offset: int) -> tuple[NDArray[np.float64], bool]:
         step_h = min(horizon, n_out - offset)
         window_data = data[offset : offset + window_length]
-        fit_w = BEKKModel(window_data, spec=result.spec).fit(max_iter=max_iter, crit=crit)
-        fc_w = forecast_bekk(fit_w, horizon=step_h, ci=0.5)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", UserWarning)
+            fit_w = BEKKModel(window_data, spec=result.spec).fit(max_iter=max_iter, crit=crit)
+        fc_w = forecast_bekk(fit_w, horizon=step_h, compute_ci=False)
         var_w = fc_w.var(p=p, portfolio_weights=w_arr, distribution=distribution)
-        return var_w.var
+        return var_w.var, fit_w.valid
 
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            chunks = list(pool.map(_run_step, starts))
+            step_results = list(pool.map(_run_step, starts))
     else:
-        chunks = [_run_step(s) for s in starts]
+        step_results = [_run_step(s) for s in starts]
+
+    chunks = [r[0] for r in step_results]
+    n_invalid = sum(1 for _, ok in step_results if not ok)
+    if n_invalid > 0:
+        warnings.warn(
+            f"{n_invalid} of {len(step_results)} rolling backtest windows failed to produce "
+            "a valid stationary BEKK fit.",
+            UserWarning,
+            stacklevel=2,
+        )
 
     var_oos = np.concatenate(chunks, axis=0)
     if w_arr is None:

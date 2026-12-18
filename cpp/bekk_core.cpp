@@ -691,11 +691,26 @@ BhhResult bhh(
     constexpr double kBaseStep = 0.1;
 
     Eigen::VectorXd theta = theta_init;
-    double current_lik = loglike(theta, r, type, asymmetric, signs);
+    const int n = static_cast<int>(r.cols());
+    const double exp_ind = asymmetric ? expected_indicator(r, signs) : 0.0;
+    const bool init_valid = valid_model(theta, n, type, asymmetric, exp_ind);
+    double current_lik = init_valid ? loglike(theta, r, type, asymmetric, signs) : kInvalidLogLike;
 
     BhhResult res;
     res.likelihood_history.reserve(static_cast<std::size_t>(max_iter) + 1);
     res.likelihood_history.push_back(current_lik);
+
+    if (!init_valid || current_lik <= kInvalidLogLike * 0.5) {
+        // Never claim convergence when starting parameters are already invalid
+        res.theta = std::move(theta);
+        res.se = Eigen::VectorXd::Constant(res.theta.size(), std::numeric_limits<double>::quiet_NaN());
+        res.t_values = Eigen::VectorXd::Constant(res.theta.size(), std::numeric_limits<double>::quiet_NaN());
+        res.vcov = Eigen::MatrixXd::Constant(res.theta.size(), res.theta.size(), std::numeric_limits<double>::quiet_NaN());
+        res.log_likelihood = current_lik;
+        res.n_iter = 0;
+        res.converged = false;
+        return res;
+    }
 
     int iter = 0;
     bool converged = false;
@@ -716,6 +731,7 @@ BhhResult bhh(
         double best_lik = current_lik;
         Eigen::VectorXd best_theta = theta;
         Eigen::VectorXd candidate(theta.size());
+        bool improved = false;
 
         for (std::size_t idx = 0; idx + 1 < kSteps.size(); ++idx) {
             candidate.noalias() = theta + (kBaseStep * kSteps[idx]) * direction;
@@ -723,6 +739,7 @@ BhhResult bhh(
             if (cand_lik > best_lik) {
                 best_lik = cand_lik;
                 best_theta = candidate;
+                improved = true;
             }
         }
 
@@ -735,7 +752,18 @@ BhhResult bhh(
         current_lik = best_lik;
         res.likelihood_history.push_back(current_lik);
 
-        if (rel_improv < crit) {
+        if (!improved) {
+            // Distinguish genuine stationary point from failed line search
+            const double step_norm = direction.norm();
+            const double grad_rel = score_sum.norm() / denom;
+            if (step_norm < 1e-5 || grad_rel < 1e-4) {
+                converged = true;
+            } else {
+                // Line search could not find an improving step; stop without claiming convergence
+                converged = false;
+                break;
+            }
+        } else if (rel_improv < crit) {
             converged = true;
         }
     }

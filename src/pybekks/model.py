@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -112,9 +113,9 @@ class BEKKResult:
             corr = np.where(denom > 0.0, self.H_t / denom, 0.0)
         return corr
 
-    def forecast(self, horizon: int = 1, ci: float = 0.95) -> ForecastResult:
+    def forecast(self, horizon: int = 1, ci: float = 0.95, *, compute_ci: bool = True) -> ForecastResult:
         """Forecast conditional covariances and volatilities ``horizon`` steps ahead."""
-        return forecast_bekk(self, horizon=horizon, ci=ci)
+        return forecast_bekk(self, horizon=horizon, ci=ci, compute_ci=compute_ci)
 
     predict = forecast
 
@@ -260,9 +261,9 @@ class BEKKModel:
 
     def _resolve_starting_values(self) -> NDArray[np.float64]:
         init = self.spec.init_values
-        if init is None or init == "grid":
+        if init is None or (isinstance(init, str) and init == "grid"):
             return default_starting_values(self.data, self.spec)
-        if init == "simple":
+        if isinstance(init, str) and init == "simple":
             return simple_starting_values(self.data, self.spec)
         theta = np.asarray(init, dtype=np.float64).ravel()
         expected = _core.num_params(self.spec.cpp_model_type, self.spec.asymmetric, self.data.shape[1])
@@ -335,6 +336,22 @@ class BEKKModel:
         valid = bool(
             _core.valid_model(theta, n_series, self.spec.cpp_model_type, self.spec.asymmetric, exp_ind)
         )
+        converged = bool(bhh.converged)
+
+        if not valid:
+            warnings.warn(
+                "Estimated BEKK parameters violate stationarity or sign constraints "
+                "(valid=False). Consider adjusting init_values or max_iter.",
+                UserWarning,
+                stacklevel=2,
+            )
+        elif not converged:
+            warnings.warn(
+                f"BHHH optimizer did not converge within max_iter={max_iter} iterations. "
+                "Consider increasing max_iter or adjusting init_values.",
+                UserWarning,
+                stacklevel=2,
+            )
 
         return BEKKResult(
             spec=self.spec,
