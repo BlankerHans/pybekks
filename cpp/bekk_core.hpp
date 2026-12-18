@@ -34,15 +34,15 @@ struct BhhResult {
 };
 
 struct FilterResult {
-    // H_t flattened as (T, N*N), where each row stores vec(H_t) (column-major)
-    Eigen::MatrixXd H_flat;
-    // Standardized residuals e_t = L_t^{-1} r_t of shape (T, N)
+    // Sig_t flattened as (T, N*N), where each row stores vec(Sig_t) (column-major)
+    Eigen::MatrixXd Sig_flat;
+    // Standardized residuals z_t = L_t^{-1} r_t of shape (T, N)
     Eigen::MatrixXd residuals;
 };
 
 struct SimResult {
     Eigen::MatrixXd returns;  // (T, N)
-    Eigen::MatrixXd H_flat;   // (T, N*N)
+    Eigen::MatrixXd Sig_flat;   // (T, N*N)
 };
 
 /// Number of free parameters for any of the 6 BEKK(1,1) models.
@@ -143,7 +143,7 @@ struct SimResult {
     bool legacy_t0_c_deriv = false
 );
 
-/// Filter conditional covariance path H_t and standardized residuals e_t for any of the 6 models.
+/// Filter conditional covariance path Sig_t and standardized residuals z_t for any of the 6 models.
 [[nodiscard]] FilterResult filter(
     const Eigen::Ref<const Eigen::MatrixXd>& r,
     const Eigen::Ref<const Eigen::VectorXd>& theta,
@@ -167,7 +167,7 @@ struct SimResult {
 /// Volatility Impulse Response Function (Hafner & Herwartz, 2006) for symmetric BEKK models.
 /// Returns matrix of shape (periods, N*(N+1)/2) containing vech(VIRF_h) per row.
 [[nodiscard]] Eigen::MatrixXd virf_symmetric(
-    const Eigen::Ref<const Eigen::MatrixXd>& H_t,
+    const Eigen::Ref<const Eigen::MatrixXd>& Sig_t,
     const Eigen::Ref<const Eigen::VectorXd>& theta,
     const Eigen::Ref<const Eigen::VectorXd>& shock,
     int periods,

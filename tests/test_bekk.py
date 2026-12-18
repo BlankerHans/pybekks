@@ -111,7 +111,7 @@ def test_score_matches_bekks_legacy_and_finite_diff_2d(stocks_bonds: np.ndarray)
         dtype=np.float64,
     )
 
-    # 1. Legacy BEKKs compatibility check (non-zero dHdc at t=0)
+    # 1. Legacy BEKKs compatibility check (non-zero dSig_dC at t=0)
     score_legacy = _core.score_bekk(theta, stocks_bonds, legacy_t0_c_deriv=True)
     assert math.trunc(float(score_legacy.sum())) == -166954
 
@@ -192,7 +192,7 @@ def test_high_level_api_2d_and_3d(stocks_bonds: np.ndarray, gold_stocks_bonds: n
     assert round(res2.log_likelihood) == -7382
     assert round(float(res2.theta.sum())) == 2
     assert res2.valid is True
-    assert res2.H_t.shape == (stocks_bonds.shape[0], 2, 2)
+    assert res2.Sig_t.shape == (stocks_bonds.shape[0], 2, 2)
     assert res2.residuals.shape == stocks_bonds.shape
 
     # Residuals should have approx identity covariance
@@ -213,4 +213,4 @@ def test_high_level_api_2d_and_3d(stocks_bonds: np.ndarray, gold_stocks_bonds: n
     assert round(res3.log_likelihood) == 75249
     assert round(float(res3.theta.sum())) == 4
     assert res3.valid is True
-    assert res3.H_t.shape == (gold_stocks_bonds.shape[0], 3, 3)
+    assert res3.Sig_t.shape == (gold_stocks_bonds.shape[0], 3, 3)

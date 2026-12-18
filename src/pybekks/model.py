@@ -27,6 +27,10 @@ from pybekks.spec import BEKKSpec
 from pybekks.starting_values import default_starting_values, simple_starting_values
 
 
+class _SingularDataError(ValueError):
+    """The initial second moment of the returns is singular."""
+
+
 def _extract_array_and_names(data: ArrayLike) -> tuple[NDArray[np.float64], tuple[str, ...]]:
     names: tuple[str, ...] | None = None
     if hasattr(data, "columns"):
@@ -42,6 +46,11 @@ def _extract_array_and_names(data: ArrayLike) -> tuple[NDArray[np.float64], tupl
         raise ValueError("Data must contain at least 2 series (columns).")
     if not np.all(np.isfinite(arr)):
         raise ValueError("Data contains NaN or infinite values.")
+    if np.linalg.matrix_rank(arr) < arr.shape[1]:
+        raise _SingularDataError(
+            "Returns must have full column rank for the initial covariance. "
+            "Check for zero or linearly dependent series and too few observations."
+        )
 
     if names is None:
         names = tuple(f"y{i + 1}" for i in range(arr.shape[1]))
@@ -61,7 +70,10 @@ def _format_matrix(title: str, mat: NDArray[np.float64], names: Sequence[str]) -
 
 @dataclass
 class BEKKResult:
-    """Estimation result for any fitted BEKK(1,1) model."""
+    """Fitted BEKK(1,1) with conditional covariances ``Sig_t`` of shape (T, N, N).
+
+    The suffix ``_tstat`` denotes coefficient t-statistics, not a time index.
+    """
 
     spec: BEKKSpec
     series_names: tuple[str, ...]
@@ -76,10 +88,10 @@ class BEKKResult:
     A_se: NDArray[np.float64]
     B_se: NDArray[np.float64] | None
     G_se: NDArray[np.float64]
-    C_t: NDArray[np.float64]
-    A_t: NDArray[np.float64]
-    B_t: NDArray[np.float64] | None
-    G_t: NDArray[np.float64]
+    C_tstat: NDArray[np.float64]
+    A_tstat: NDArray[np.float64]
+    B_tstat: NDArray[np.float64] | None
+    G_tstat: NDArray[np.float64]
     theta: NDArray[np.float64]
     se: NDArray[np.float64]
     t_values: NDArray[np.float64]
@@ -95,13 +107,44 @@ class BEKKResult:
     converged: bool
     valid: bool
     likelihood_history: NDArray[np.float64]
-    H_t: NDArray[np.float64]
+    Sig_t: NDArray[np.float64]
     residuals: NDArray[np.float64]
+
+    @property
+    def eps_t(self) -> NDArray[np.float64]:
+        """Innovations εₜ, equal to the input returns under the zero-mean model."""
+        return self.data
+
+    @property
+    def z_t(self) -> NDArray[np.float64]:
+        """Standardized innovations zₜ = Lₜ⁻¹ εₜ with Σₜ = Lₜ Lₜᵀ (Cholesky)."""
+        return self.residuals
+
+    # Read aliases for results from the 0.1.0 API.
+    @property
+    def H_t(self) -> NDArray[np.float64]:
+        return self.Sig_t
+
+    @property
+    def C_t(self) -> NDArray[np.float64]:
+        return self.C_tstat
+
+    @property
+    def A_t(self) -> NDArray[np.float64]:
+        return self.A_tstat
+
+    @property
+    def B_t(self) -> NDArray[np.float64] | None:
+        return self.B_tstat
+
+    @property
+    def G_t(self) -> NDArray[np.float64]:
+        return self.G_tstat
 
     @property
     def conditional_volatility(self) -> NDArray[np.float64]:
         """Conditional standard deviations of shape (T, N)."""
-        diag = np.diagonal(self.H_t, axis1=1, axis2=2)
+        diag = np.diagonal(self.Sig_t, axis1=1, axis2=2)
         return np.sqrt(np.maximum(diag, 0.0))
 
     @property
@@ -110,7 +153,7 @@ class BEKKResult:
         vol = self.conditional_volatility
         denom = vol[:, :, None] * vol[:, None, :]
         with np.errstate(divide="ignore", invalid="ignore"):
-            corr = np.where(denom > 0.0, self.H_t / denom, 0.0)
+            corr = np.where(denom > 0.0, self.Sig_t / denom, 0.0)
         return corr
 
     def forecast(self, horizon: int = 1, ci: float = 0.95, *, compute_ci: bool = True) -> ForecastResult:
@@ -155,18 +198,32 @@ class BEKKResult:
         p: float = 0.99,
         portfolio_weights: ArrayLike | None = None,
         distribution: VaRDistribution = "empirical",
+        *,
+        window: int | None = None,
+        df: float | None = None,
     ) -> VaRResult:
-        """Compute in-sample Value-at-Risk (univariate or portfolio)."""
+        """Compute in-sample VaR and ES per series or for fixed portfolio weights.
+
+        Use p=0.99 for the 1% lower tail. The default empirical method uses
+        all fitted standardized returns. FHS and historical simulation use
+        the preceding window (default 1000), with NaN during warm-up.
+        Student-t uses df > 2 or estimates it from excess kurtosis.
+
+        The result stores signed returns in var and es, losses in var_loss and es_loss.
+        """
         return compute_var(
-            H_t=self.H_t,
-            data=self.data,
-            residuals=self.residuals,
-            H_t_in_sample=self.H_t,
+            Sig_t=self.Sig_t,
+            data=self.eps_t,
+            Sig_t_in_sample=self.Sig_t,
             series_names=self.series_names,
             p=p,
             portfolio_weights=portfolio_weights,
             distribution=distribution,
+            window=window,
+            df=df,
         )
+
+    es = var
 
     def backtest(
         self,
@@ -278,6 +335,7 @@ class BEKKModel:
         max_iter: int = 50,
         crit: float = 1e-9,
         legacy_t0_c_deriv: bool = False,
+        warn_on_failure: bool = True,
     ) -> BEKKResult:
         """Estimate the BEKK(1,1) model using the BHHH algorithm.
 
@@ -290,9 +348,13 @@ class BEKKModel:
         max_iter : int, default=50
             Maximum number of BHHH iterations.
         crit : float, default=1e-9
-            Relative log-likelihood improvement stopping threshold.
+            Both observed and BHHH-predicted gains must be below
+            ``sqrt(crit * abs(log_likelihood))`` for convergence.
         legacy_t0_c_deriv : bool, default=False
-            Replicates R ``BEKKs``'s non-zero ``dH/dC`` at ``t=0`` for exact comparison.
+            Replicates R ``BEKKs``'s non-zero ``dSig/dC`` at ``t=0`` for exact comparison.
+        warn_on_failure : bool, default=True
+            Emit a warning for invalid or unconverged fits. Rolling backtests
+            aggregate these failures across windows instead.
         """
         n_obs, n_series = self.data.shape
         signs = self.spec.resolve_signs(n_series)
@@ -326,7 +388,7 @@ class BEKKModel:
         G = np.asarray(mats.G, dtype=np.float64)
 
         filt = _core.filter(self.data, theta, self.spec.cpp_model_type, self.spec.asymmetric, signs)
-        H_t = np.asarray(filt.H_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
+        Sig_t = np.asarray(filt.Sig_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
         residuals = np.asarray(filt.residuals, dtype=np.float64)
 
         n_params = int(theta.size)
@@ -338,16 +400,16 @@ class BEKKModel:
         )
         converged = bool(bhh.converged)
 
-        if not valid:
+        if warn_on_failure and not valid:
             warnings.warn(
                 "Estimated BEKK parameters violate stationarity or sign constraints "
                 "(valid=False). Consider adjusting init_values or max_iter.",
                 UserWarning,
                 stacklevel=2,
             )
-        elif not converged:
+        elif warn_on_failure and not converged:
             warnings.warn(
-                f"BHHH optimizer did not converge within max_iter={max_iter} iterations. "
+                f"BHHH optimizer did not converge after {bhh.n_iter} iterations (max_iter={max_iter}). "
                 "Consider increasing max_iter or adjusting init_values.",
                 UserWarning,
                 stacklevel=2,
@@ -367,10 +429,10 @@ class BEKKModel:
             A_se=np.asarray(se_mats.A, dtype=np.float64),
             B_se=np.asarray(se_mats.B, dtype=np.float64) if self.spec.asymmetric else None,
             G_se=np.asarray(se_mats.G, dtype=np.float64),
-            C_t=np.asarray(t_mats.C, dtype=np.float64),
-            A_t=np.asarray(t_mats.A, dtype=np.float64),
-            B_t=np.asarray(t_mats.B, dtype=np.float64) if self.spec.asymmetric else None,
-            G_t=np.asarray(t_mats.G, dtype=np.float64),
+            C_tstat=np.asarray(t_mats.C, dtype=np.float64),
+            A_tstat=np.asarray(t_mats.A, dtype=np.float64),
+            B_tstat=np.asarray(t_mats.B, dtype=np.float64) if self.spec.asymmetric else None,
+            G_tstat=np.asarray(t_mats.G, dtype=np.float64),
             theta=theta,
             se=se,
             t_values=t_values,
@@ -386,7 +448,7 @@ class BEKKModel:
             converged=bool(bhh.converged),
             valid=valid,
             likelihood_history=np.asarray(bhh.likelihood_history, dtype=np.float64),
-            H_t=H_t,
+            Sig_t=Sig_t,
             residuals=residuals,
         )
 

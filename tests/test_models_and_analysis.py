@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import math
+import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -233,9 +235,12 @@ def test_fit_all_6_models_match_bekks(stocks_bonds: np.ndarray, gold_stocks_bond
     assert res_d.valid is True
 
     # Asymmetric Diagonal BEKK 3D (BEKKs test-bekk_fit.R: round(ll) == 75068)
-    res_da3 = bekk_fit(gold_stocks_bonds, BEKKSpec("dbekk", asymmetric=True), qml_se=True)
+    # Stationarity limits the step while the score is still large.
+    with pytest.warns(UserWarning, match="did not converge"):
+        res_da3 = bekk_fit(gold_stocks_bonds, BEKKSpec("dbekk", asymmetric=True), qml_se=True)
     assert round(res_da3.log_likelihood) == 75068
     assert res_da3.valid is True
+    assert res_da3.converged is False
 
     # Symmetric Scalar BEKK 2D & 3D (BEKKs: -7417 and 74997)
     res_s2 = bekk_fit(stocks_bonds, BEKKSpec("sbekk", asymmetric=False), qml_se=True)
@@ -260,10 +265,30 @@ def test_fit_all_6_models_match_bekks(stocks_bonds: np.ndarray, gold_stocks_bond
 # ---------------------------------------------------------------------------
 
 
+def test_bekk_notation_and_legacy_attributes(stocks_bonds: np.ndarray) -> None:
+    fit = bekk_fit(stocks_bonds)
+    forecast = fit.forecast()
+    sim = fit.simulate(n_obs=10)
+
+    eps = fit.eps_t[-1]
+    expected = fit.C @ fit.C.T + fit.A.T @ np.outer(eps, eps) @ fit.A + fit.G.T @ fit.Sig_t[-1] @ fit.G
+    np.testing.assert_allclose(forecast.Sig_t[0], expected)
+    np.testing.assert_allclose(np.linalg.cholesky(fit.Sig_t[-1]) @ fit.z_t[-1], eps)
+    for result in (fit, forecast, sim):
+        assert result.Sig_t is result.H_t
+    assert forecast.Sig_t_lower is forecast.H_t_lower
+    assert forecast.Sig_t_upper is forecast.H_t_upper
+    assert sim.eps_t is sim.returns
+    assert fit.A_tstat is fit.A_t
+    assert fit.B_tstat is fit.B_t is None
+    assert fit.C_tstat is fit.C_t
+    assert fit.G_tstat is fit.G_t
+
+
 def test_forecast_and_var(stocks_bonds: np.ndarray) -> None:
     res = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=False), qml_se=True)
     fc = res.forecast(horizon=10, ci=0.95)
-    assert fc.H_t.shape == (10, 2, 2)
+    assert fc.Sig_t.shape == (10, 2, 2)
     assert fc.volatility.shape == (10, 2)
     assert fc.correlations.shape == (10, 2, 2)
     assert np.all(fc.volatility > 0.0)
@@ -286,8 +311,8 @@ def test_forecast_and_var(stocks_bonds: np.ndarray) -> None:
     res_a = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=True))
     fc_a1 = res_a.forecast(horizon=1)
     fc_a5 = res_a.forecast(horizon=5)
-    assert fc_a1.H_t.shape == (1, 2, 2)
-    assert fc_a5.H_t.shape == (5, 2, 2)
+    assert fc_a1.Sig_t.shape == (1, 2, 2)
+    assert fc_a5.Sig_t.shape == (5, 2, 2)
 
 
 def test_simulate_and_parameter_recovery() -> None:
@@ -296,7 +321,7 @@ def test_simulate_and_parameter_recovery() -> None:
     theta_true = np.array([0.20, 0.05, 0.20, 0.08, 0.88])
     sim = simulate_bekk(spec, theta_true, n_obs=3000, n_series=2, seed=12345)
     assert sim.returns.shape == (3000, 2)
-    assert sim.H_t.shape == (3000, 2, 2)
+    assert sim.Sig_t.shape == (3000, 2, 2)
 
     fit = BEKKModel(sim.returns, spec).fit(qml_se=True)
     assert fit.valid is True
@@ -409,10 +434,10 @@ def test_virf_time_shock_exact_decomposition_consistency(stocks_bonds: np.ndarra
     v = res.virf(time=t_idx, horizon=5, time_shock=True)
 
     # Exact theoretical horizon-1 VIRF for realized shock r_t:
-    # V_1 = A^T (r_t r_t^T - H_t) A
+    # V_1 = A^T (r_t r_t^T - Sig_t) A
     r_t = stocks_bonds[t_idx]
-    H_t = res.H_t[t_idx]
-    V_1_expected = res.A.T @ (np.outer(r_t, r_t) - H_t) @ res.A
+    Sig_t = res.Sig_t[t_idx]
+    V_1_expected = res.A.T @ (np.outer(r_t, r_t) - Sig_t) @ res.A
     vech_expected = np.array([V_1_expected[0, 0], V_1_expected[1, 0], V_1_expected[1, 1]])
     np.testing.assert_allclose(v.virf[0], vech_expected, rtol=1e-12, atol=1e-12)
 
@@ -431,11 +456,72 @@ def test_forecast_refiltered_ci_and_compute_ci_flag(stocks_bonds: np.ndarray) ->
     res = bekk_fit(stocks_bonds, BEKKSpec("bekk", asymmetric=False), qml_se=True)
     fc = res.forecast(horizon=1, ci=0.95, compute_ci=True)
     assert fc.volatility_lower is not None and fc.volatility_upper is not None
-    # With H_T re-filtering, 1-step-ahead half-width reflects total parameter uncertainty
+    # With Sig_T re-filtering, 1-step-ahead half-width reflects total parameter uncertainty
     half_width_0 = float(fc.volatility[0, 0] - fc.volatility_lower[0, 0])
     assert half_width_0 > 0.002
 
     fc_fast = res.forecast(horizon=5, compute_ci=False)
     assert fc_fast.volatility_lower is None
-    assert fc_fast.H_t.shape == (5, 2, 2)
+    assert fc_fast.Sig_t.shape == (5, 2, 2)
+
+
+def test_scalar_bhhh_can_move_past_asymmetry_boundary(gold_stocks_bonds: np.ndarray) -> None:
+    spec = BEKKSpec("sbekk", asymmetric=True)
+    with pytest.warns(UserWarning, match="did not converge"):
+        fit = bekk_fit(gold_stocks_bonds, spec)
+    # The old line search stalled at b ~= 8e-8 with log likelihood 73570.
+    assert fit.valid and fit.log_likelihood > 74996
+    assert not fit.converged and fit.n_iter == 50
+    assert np.all(np.diff(fit.likelihood_history) >= 0)
+
+
+@pytest.mark.parametrize("data", [
+    np.zeros((100, 2)),
+    np.column_stack((np.arange(100), np.zeros(100))),
+    np.tile(np.arange(100)[:, None], (1, 2)),
+    np.eye(3, 4),
+])
+def test_singular_initial_moment_rejected(data: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="full column rank"):
+        bekk_fit(data)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_no_backtest_statistics_when_all_fits_fail(stocks_bonds: np.ndarray, workers: int) -> None:
+    fit = bekk_fit(stocks_bonds, BEKKSpec("sbekk"))
+    filters = warnings.filters.copy()
+    with pytest.raises(RuntimeError, match="No.*converged"):
+        fit.backtest(window_length=6000, horizon=10, max_iter=1, max_workers=workers)
+    assert warnings.filters == filters
+
+
+def test_singular_window_preserves_short_final_forecast(stocks_bonds: np.ndarray) -> None:
+    data = np.vstack([np.zeros((6000, 2)), stocks_bonds[:6003]])
+    fit = BEKKModel(data, BEKKSpec("sbekk")).fit(max_iter=1, warn_on_failure=False)
+    with pytest.warns(UserWarning, match="1 of 2"):
+        bt = fit.backtest(window_length=6000, horizon=6000, max_workers=2)
+    assert np.isnan(bt.var[:6000]).all()
+    assert np.isfinite(bt.var[6000:]).all()
+    assert "Scored observations: 3/6003" in bt.summary()
+    np.testing.assert_allclose(bt.hit_rate, (data[-3:] < bt.var[-3:]).mean(axis=0))
+
+
+@pytest.mark.parametrize("weights", [None, [0.5, 0.5]])
+def test_backtest_excludes_failed_windows_without_joining_gaps(
+    stocks_bonds: np.ndarray, monkeypatch: pytest.MonkeyPatch, weights: list[float] | None
+) -> None:
+    fit = bekk_fit(stocks_bonds, BEKKSpec("sbekk"))
+    outcomes = iter([fit, replace(fit, converged=False), replace(fit, valid=False), fit])
+    monkeypatch.setattr(BEKKModel, "fit", lambda self, **kwargs: next(outcomes))
+    with pytest.warns(UserWarning, match="2 of 4"):
+        bt = fit.backtest(window_length=fit.n_obs - 4, portfolio_weights=weights, p=0.5, distribution="normal")
+    assert (bt.n_windows, bt.n_converged, bt.n_failed, bt.convergence_rate) == (4, 2, 2, 0.5)
+    assert np.isnan(bt.var[1:3]).all()
+    assert np.ma.getmaskarray(bt.exceedances)[1:3].all()
+    valid_hits = bt.out_of_sample_returns[[0, 3]] < bt.var[[0, 3]]
+    np.testing.assert_allclose(bt.hit_rate, np.atleast_1d(valid_hits.mean(axis=0)))
+    expected_stat = np.where(bt.hit_rate == 0.5, 0.0, 4 * np.log(2.0))
+    np.testing.assert_allclose(bt.kupiec_stat, expected_stat)
+    assert np.isnan(bt.christoffersen_ind_pvalue).all()
+    assert np.isnan(bt.christoffersen_cc_pvalue).all()
 

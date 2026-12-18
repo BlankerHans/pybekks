@@ -15,30 +15,30 @@ from pybekks.spec import BEKKSpec
 if TYPE_CHECKING:
     from pybekks.model import BEKKResult
 
-VaRDistribution = Literal["empirical", "normal", "t"]
+VaRDistribution = Literal["empirical", "normal", "t", "fhs", "historical"]
 
 
-def _cov_to_vol_and_corr(H_t: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
-    """Extract conditional standard deviations (T, N) and correlations (T, N, N) from H_t (T, N, N)."""
-    diag = np.diagonal(H_t, axis1=1, axis2=2)
+def _cov_to_vol_and_corr(Sig_t: NDArray[np.float64]) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Extract conditional standard deviations (T, N) and correlations (T, N, N) from Sig_t (T, N, N)."""
+    diag = np.diagonal(Sig_t, axis1=1, axis2=2)
     vol = np.sqrt(np.maximum(diag, 0.0))
     denom = vol[:, :, None] * vol[:, None, :]
     with np.errstate(divide="ignore", invalid="ignore"):
-        corr = np.where(denom > 0.0, H_t / denom, 0.0)
+        corr = np.where(denom > 0.0, Sig_t / denom, 0.0)
     return vol, corr
 
 
 def _forecast_path(
-    H_last: NDArray[np.float64],
-    r_last: NDArray[np.float64],
+    Sig_last: NDArray[np.float64],
+    eps_last: NDArray[np.float64],
     theta: NDArray[np.float64],
     spec: BEKKSpec,
     signs: NDArray[np.float64],
     expected_ind: float,
     horizon: int,
 ) -> NDArray[np.float64]:
-    """Compute exact multi-step-ahead conditional expectation E_T[H_{T+h}] for h = 1..horizon."""
-    n = H_last.shape[0]
+    """Compute exact multi-step-ahead conditional expectation E_T[Sig_{T+h}] for h = 1..horizon."""
+    n = Sig_last.shape[0]
     mats = _core.unpack_theta(theta, n, spec.cpp_model_type, spec.asymmetric)
     C = np.asarray(mats.C, dtype=np.float64)
     A = np.asarray(mats.A, dtype=np.float64)
@@ -46,48 +46,48 @@ def _forecast_path(
     G = np.asarray(mats.G, dtype=np.float64)
     CC = C @ C.T
 
-    H_out = np.empty((horizon, n, n), dtype=np.float64)
-    r_outer = np.outer(r_last, r_last)
+    Sig_out = np.empty((horizon, n, n), dtype=np.float64)
+    eps_outer = np.outer(eps_last, eps_last)
 
     ind_last = 0
     if spec.asymmetric:
-        ind_last = 1 if np.all(signs * r_last >= 0.0) else 0
+        ind_last = 1 if np.all(signs * eps_last >= 0.0) else 0
 
-    # Step h = 1 uses realized r_T and H_T
+    # Step h = 1 uses realized eps_T and Sig_T
     if spec.model_type == "sbekk":
         a_s, b_s, g_s = float(mats.a_scalar), float(mats.b_scalar), float(mats.g_scalar)
         arch_w = a_s + (b_s if ind_last else 0.0)
-        H_cur = CC + arch_w * r_outer + g_s * H_last
-        H_out[0] = H_cur
-        # Steps h >= 2 use E_T[r_{T+h-1} r_{T+h-1}^T] = H_{T+h-1}
+        Sig_cur = CC + arch_w * eps_outer + g_s * Sig_last
+        Sig_out[0] = Sig_cur
+        # Steps h >= 2 use E_T[eps_{T+h-1} eps_{T+h-1}^T] = Sig_{T+h-1}
         pers = a_s + (expected_ind * b_s if spec.asymmetric else 0.0) + g_s
         for h in range(1, horizon):
-            H_cur = CC + pers * H_cur
-            H_out[h] = H_cur
+            Sig_cur = CC + pers * Sig_cur
+            Sig_out[h] = Sig_cur
     else:
-        H_cur = CC + A.T @ r_outer @ A + G.T @ H_last @ G
+        Sig_cur = CC + A.T @ eps_outer @ A + G.T @ Sig_last @ G
         if spec.asymmetric and ind_last:
-            H_cur = H_cur + B.T @ r_outer @ B
-        H_out[0] = 0.5 * (H_cur + H_cur.T)
+            Sig_cur = Sig_cur + B.T @ eps_outer @ B
+        Sig_out[0] = 0.5 * (Sig_cur + Sig_cur.T)
         for h in range(1, horizon):
-            H_next = CC + A.T @ H_cur @ A + G.T @ H_cur @ G
+            Sig_next = CC + A.T @ Sig_cur @ A + G.T @ Sig_cur @ G
             if spec.asymmetric:
-                H_next = H_next + expected_ind * (B.T @ H_cur @ B)
-            H_cur = 0.5 * (H_next + H_next.T)
-            H_out[h] = H_cur
+                Sig_next = Sig_next + expected_ind * (B.T @ Sig_cur @ B)
+            Sig_cur = 0.5 * (Sig_next + Sig_next.T)
+            Sig_out[h] = Sig_cur
 
-    return H_out
+    return Sig_out
 
 
 @dataclass
 class ForecastResult:
     """Multi-step-ahead conditional covariance & volatility forecast."""
 
-    H_t: NDArray[np.float64]
+    Sig_t: NDArray[np.float64]
     volatility: NDArray[np.float64]
     correlations: NDArray[np.float64]
-    H_t_lower: NDArray[np.float64] | None
-    H_t_upper: NDArray[np.float64] | None
+    Sig_t_lower: NDArray[np.float64] | None
+    Sig_t_upper: NDArray[np.float64] | None
     volatility_lower: NDArray[np.float64] | None
     volatility_upper: NDArray[np.float64] | None
     horizon: int
@@ -95,23 +95,48 @@ class ForecastResult:
     series_names: tuple[str, ...]
     _fit_result: BEKKResult
 
+    @property
+    def H_t(self) -> NDArray[np.float64]:
+        return self.Sig_t
+
+    @property
+    def H_t_lower(self) -> NDArray[np.float64] | None:
+        return self.Sig_t_lower
+
+    @property
+    def H_t_upper(self) -> NDArray[np.float64] | None:
+        return self.Sig_t_upper
+
     def var(
         self,
         p: float = 0.99,
         portfolio_weights: ArrayLike | None = None,
         distribution: VaRDistribution = "empirical",
+        *,
+        window: int | None = None,
+        df: float | None = None,
     ) -> VaRResult:
-        """Compute Value-at-Risk over the forecasted horizon."""
+        """Compute VaR and ES per forecast step using the fitted history.
+
+        FHS and historical simulation use the last window (default 1000)
+        at the forecast origin. Student-t accepts fixed df > 2.
+
+        The result stores signed returns in var and es, losses in var_loss and es_loss.
+        """
         return compute_var(
-            H_t=self.H_t,
-            data=self._fit_result.data,
-            residuals=self._fit_result.residuals,
-            H_t_in_sample=self._fit_result.H_t,
+            Sig_t=self.Sig_t,
+            data=self._fit_result.eps_t,
+            Sig_t_in_sample=self._fit_result.Sig_t,
             series_names=self.series_names,
             p=p,
             portfolio_weights=portfolio_weights,
             distribution=distribution,
+            window=window,
+            df=df,
+            forecast=True,
         )
+
+    es = var
 
 
 def forecast_bekk(
@@ -123,9 +148,9 @@ def forecast_bekk(
 ) -> ForecastResult:
     """Forecast conditional covariances, volatilities, and correlations ``horizon`` steps ahead.
 
-    Uses exact recursive conditional expectations ``E_T[H_{T+h}]`` and computes
+    Uses exact recursive conditional expectations ``E_T[Sig_{T+h}]`` and computes
     two-sided confidence bands via the delta method using the full parameter
-    covariance matrix ``result.vcov``, re-filtering ``H_T(theta)`` for each
+    covariance matrix ``result.vcov``, re-filtering ``Sig_T(theta)`` for each
     finite-difference perturbation so total parameter estimation uncertainty
     (including filtering sensitivity) is captured.
     """
@@ -134,26 +159,26 @@ def forecast_bekk(
     if not (0.0 < ci < 1.0):
         raise ValueError("ci must lie in (0, 1).")
 
-    H_last = result.H_t[-1]
-    r_last = result.data[-1]
-    H_fc = _forecast_path(
-        H_last=H_last,
-        r_last=r_last,
+    Sig_last = result.Sig_t[-1]
+    eps_last = result.eps_t[-1]
+    Sig_fc = _forecast_path(
+        Sig_last=Sig_last,
+        eps_last=eps_last,
         theta=result.theta,
         spec=result.spec,
         signs=result.signs,
         expected_ind=result.expected_indicator,
         horizon=horizon,
     )
-    vol, corr = _cov_to_vol_and_corr(H_fc)
+    vol, corr = _cov_to_vol_and_corr(Sig_fc)
 
     if not compute_ci:
         return ForecastResult(
-            H_t=H_fc,
+            Sig_t=Sig_fc,
             volatility=vol,
             correlations=corr,
-            H_t_lower=None,
-            H_t_upper=None,
+            Sig_t_lower=None,
+            Sig_t_upper=None,
             volatility_lower=None,
             volatility_upper=None,
             horizon=horizon,
@@ -163,11 +188,11 @@ def forecast_bekk(
         )
 
     # Delta-method confidence bands using full parameter vcov (BHHH or QML sandwich)
-    # Re-filter H_T(theta +/- step) so dH_T / dtheta is properly accounted for.
+    # Re-filter Sig_T(theta +/- step) so dSig_T / dtheta is properly accounted for.
     p = result.theta.size
     n = result.n_series
     eps = 1e-6
-    jac_H = np.empty((H_fc.size, p), dtype=np.float64)
+    jac_Sig = np.empty((Sig_fc.size, p), dtype=np.float64)
     jac_vol = np.empty((vol.size, p), dtype=np.float64)
 
     for k in range(p):
@@ -180,33 +205,33 @@ def forecast_bekk(
 
         filt_p = _core.filter(result.data, th_p, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
         filt_m = _core.filter(result.data, th_m, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
-        H_last_p = np.asarray(filt_p.H_flat[-1], dtype=np.float64).reshape(n, n)
-        H_last_m = np.asarray(filt_m.H_flat[-1], dtype=np.float64).reshape(n, n)
+        Sig_last_p = np.asarray(filt_p.Sig_flat[-1], dtype=np.float64).reshape(n, n)
+        Sig_last_m = np.asarray(filt_m.Sig_flat[-1], dtype=np.float64).reshape(n, n)
 
-        H_p = _forecast_path(H_last_p, r_last, th_p, result.spec, result.signs, result.expected_indicator, horizon)
-        H_m = _forecast_path(H_last_m, r_last, th_m, result.spec, result.signs, result.expected_indicator, horizon)
-        vol_p, _ = _cov_to_vol_and_corr(H_p)
-        vol_m, _ = _cov_to_vol_and_corr(H_m)
+        Sig_p = _forecast_path(Sig_last_p, eps_last, th_p, result.spec, result.signs, result.expected_indicator, horizon)
+        Sig_m = _forecast_path(Sig_last_m, eps_last, th_m, result.spec, result.signs, result.expected_indicator, horizon)
+        vol_p, _ = _cov_to_vol_and_corr(Sig_p)
+        vol_m, _ = _cov_to_vol_and_corr(Sig_m)
 
-        jac_H[:, k] = (H_p.ravel() - H_m.ravel()) / (2.0 * h_k)
+        jac_Sig[:, k] = (Sig_p.ravel() - Sig_m.ravel()) / (2.0 * h_k)
         jac_vol[:, k] = (vol_p.ravel() - vol_m.ravel()) / (2.0 * h_k)
 
     z = float(stats.norm.ppf(0.5 + 0.5 * ci))
 
-    se_H = np.sqrt(np.maximum(np.sum((jac_H @ result.vcov) * jac_H, axis=1), 0.0)).reshape(H_fc.shape)
+    se_Sig = np.sqrt(np.maximum(np.sum((jac_Sig @ result.vcov) * jac_Sig, axis=1), 0.0)).reshape(Sig_fc.shape)
     se_vol = np.sqrt(np.maximum(np.sum((jac_vol @ result.vcov) * jac_vol, axis=1), 0.0)).reshape(vol.shape)
 
-    H_lo = H_fc - z * se_H
-    H_hi = H_fc + z * se_H
+    Sig_lo = Sig_fc - z * se_Sig
+    Sig_hi = Sig_fc + z * se_Sig
     vol_lo = np.maximum(vol - z * se_vol, 0.0)
     vol_hi = vol + z * se_vol
 
     return ForecastResult(
-        H_t=H_fc,
+        Sig_t=Sig_fc,
         volatility=vol,
         correlations=corr,
-        H_t_lower=H_lo,
-        H_t_upper=H_hi,
+        Sig_t_lower=Sig_lo,
+        Sig_t_upper=Sig_hi,
         volatility_lower=vol_lo,
         volatility_upper=vol_hi,
         horizon=horizon,
@@ -221,16 +246,25 @@ class SimulationResult:
     """Simulated multivariate returns and conditional covariance path."""
 
     returns: NDArray[np.float64]
-    H_t: NDArray[np.float64]
+    Sig_t: NDArray[np.float64]
+
+    @property
+    def eps_t(self) -> NDArray[np.float64]:
+        """Simulated innovations εₜ under the zero-mean model."""
+        return self.returns
+
+    @property
+    def H_t(self) -> NDArray[np.float64]:
+        return self.Sig_t
 
     @property
     def conditional_volatility(self) -> NDArray[np.float64]:
-        vol, _ = _cov_to_vol_and_corr(self.H_t)
+        vol, _ = _cov_to_vol_and_corr(self.Sig_t)
         return vol
 
     @property
     def conditional_correlations(self) -> NDArray[np.float64]:
-        _, corr = _cov_to_vol_and_corr(self.H_t)
+        _, corr = _cov_to_vol_and_corr(self.Sig_t)
         return corr
 
 
@@ -259,8 +293,8 @@ def simulate_bekk(
         int(seed),
     )
     returns = np.asarray(sim.returns, dtype=np.float64)
-    H_t = np.asarray(sim.H_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
-    return SimulationResult(returns=returns, H_t=H_t)
+    Sig_t = np.asarray(sim.Sig_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
+    return SimulationResult(returns=returns, Sig_t=Sig_t)
 
 
 @dataclass
@@ -280,12 +314,12 @@ class VIRFResult:
 
 
 def _symmetric_inv_sqrt_residuals(
-    data: NDArray[np.float64], H_t: NDArray[np.float64]
+    data: NDArray[np.float64], Sig_t: NDArray[np.float64]
 ) -> NDArray[np.float64]:
-    """Compute order-invariant standardized residuals xi_t = H_t^{-1/2} r_t via symmetric eigendecomposition."""
-    evals, evecs = np.linalg.eigh(H_t)  # (T, N), (T, N, N)
+    """Compute order-invariant standardized residuals xi_t = Sig_t^{-1/2} eps_t via symmetric eigendecomposition."""
+    evals, evecs = np.linalg.eigh(Sig_t)  # (T, N), (T, N, N)
     inv_sqrt_evals = 1.0 / np.sqrt(np.maximum(evals, 1e-18))
-    # H_t^{-1/2} r_t = Q diag(lambda^{-1/2}) Q^T r_t
+    # Sig_t^{-1/2} eps_t = Q diag(lambda^{-1/2}) Q^T eps_t
     proj = np.einsum("tji,tj->ti", evecs, data)
     return np.einsum("tij,tj->ti", evecs, inv_sqrt_evals * proj)
 
@@ -301,10 +335,10 @@ def virf_bekk(
 ) -> VIRFResult:
     """Compute Volatility Impulse Response Functions (VIRF) with delta-method confidence bands.
 
-    Uses the symmetric matrix square root ``H_t^{1/2}`` consistently for both
-    residual standardization ``xi_t = H_t^{-1/2} r_t`` and shock propagation
+    Uses the symmetric matrix square root ``Sig_t^{1/2}`` consistently for both
+    residual standardization ``xi_t = Sig_t^{-1/2} eps_t`` and shock propagation
     (Hafner & Herwartz, 2006), ensuring order invariance and exact recovery of
-    ``r_t r_t^T - H_t`` when ``time_shock=True``.
+    ``eps_t eps_t^T - Sig_t`` when ``time_shock=True``.
 
     Parameters
     ----------
@@ -321,7 +355,7 @@ def virf_bekk(
     ci : float, default=0.90
         Two-sided confidence level in ``(0, 1)``.
     time_shock : bool, default=False
-        If ``True``, uses the realized symmetric-root standardized residual ``H_t^{-1/2} r_t`` at ``time``.
+        If ``True``, uses the realized symmetric-root standardized residual ``Sig_t^{-1/2} eps_t`` at ``time``.
     """
     if result.spec.asymmetric:
         raise NotImplementedError("VIRFs are currently implemented only for symmetric BEKK models.")
@@ -335,19 +369,19 @@ def virf_bekk(
         raise ValueError("ci must lie in (0, 1).")
 
     n = result.n_series
-    H_t0 = result.H_t[time]
+    Sig_t0 = result.Sig_t[time]
 
     if time_shock:
-        evals, evecs = np.linalg.eigh(H_t0)
+        evals, evecs = np.linalg.eigh(Sig_t0)
         inv_sqrt = evecs @ np.diag(1.0 / np.sqrt(np.maximum(evals, 1e-18))) @ evecs.T
-        shock = inv_sqrt @ result.data[time]
+        shock = inv_sqrt @ result.eps_t[time]
     else:
-        sym_resid = _symmetric_inv_sqrt_residuals(result.data, result.H_t)
+        sym_resid = _symmetric_inv_sqrt_residuals(result.eps_t, result.Sig_t)
         shock = np.zeros(n, dtype=np.float64)
         shock[index_series] = float(np.quantile(sym_resid[:, index_series], q))
 
     virf_mat = np.asarray(
-        _core.virf_symmetric(H_t0, result.theta, shock, horizon, result.spec.cpp_model_type),
+        _core.virf_symmetric(Sig_t0, result.theta, shock, horizon, result.spec.cpp_model_type),
         dtype=np.float64,
     )
 
@@ -361,11 +395,11 @@ def virf_bekk(
         h_k = eps * max(1.0, abs(float(result.theta[k])))
         step[k] = h_k
         v_plus = np.asarray(
-            _core.virf_symmetric(H_t0, result.theta + step, shock, horizon, result.spec.cpp_model_type),
+            _core.virf_symmetric(Sig_t0, result.theta + step, shock, horizon, result.spec.cpp_model_type),
             dtype=np.float64,
         ).ravel()
         v_minus = np.asarray(
-            _core.virf_symmetric(H_t0, result.theta - step, shock, horizon, result.spec.cpp_model_type),
+            _core.virf_symmetric(Sig_t0, result.theta - step, shock, horizon, result.spec.cpp_model_type),
             dtype=np.float64,
         ).ravel()
         jac[:, k] = (v_plus - v_minus) / (2.0 * h_k)
@@ -403,100 +437,113 @@ def virf_bekk(
 
 @dataclass
 class VaRResult:
-    """Value-at-Risk estimates (univariate per series or portfolio)."""
+    """Signed return quantiles (var) and lower-tail means (es) for assets or a portfolio.
+
+    Use var_loss and es_loss for the loss convention. Quantiles are on the
+    innovation scale except for unfiltered historical simulation.
+    """
 
     var: NDArray[np.float64]
+    es: NDArray[np.float64]
     p: float
     distribution: VaRDistribution
     portfolio_weights: NDArray[np.float64] | None
     quantiles: NDArray[np.float64]
     series_names: tuple[str, ...]
 
+    @property
+    def var_loss(self) -> NDArray[np.float64]:
+        return -self.var
 
-def _student_t_unit_quantile(samples: NDArray[np.float64], alpha_tail: float) -> float:
-    """Unit-variance Student-t quantile matched to sample excess kurtosis."""
-    excess_kurt = float(stats.kurtosis(samples, fisher=True, bias=True))
-    if excess_kurt <= 1e-6:
-        return float(stats.norm.ppf(alpha_tail))
-    df = max(6.0 / excess_kurt + 4.0, 4.001)
-    return float(stats.t.ppf(alpha_tail, df=df) / np.sqrt(df / (df - 2.0)))
+    @property
+    def es_loss(self) -> NDArray[np.float64]:
+        return -self.es
+
+
+def _empirical_tail(samples: NDArray[np.float64], alpha: float) -> tuple[NDArray, NDArray]:
+    q = np.quantile(samples, alpha, axis=0)
+    return q, np.mean(samples, axis=0, where=samples <= q)
+
+
+def _parametric_tail(alpha: float, df: float | None) -> tuple[float, float]:
+    if df is None:
+        q = stats.norm.ppf(alpha)
+        return q, -stats.norm.pdf(q) / alpha
+    # Both the quantile and the conditional tail mean need unit-variance scaling.
+    scale = np.sqrt((df - 2) / df)
+    q = stats.t.ppf(alpha, df)
+    return scale * q, -scale * (df + q**2) / (df - 1) * stats.t.pdf(q, df) / alpha
 
 
 def compute_var(
-    H_t: NDArray[np.float64],
+    Sig_t: NDArray[np.float64],
     data: NDArray[np.float64],
-    residuals: NDArray[np.float64],
-    H_t_in_sample: NDArray[np.float64],
+    Sig_t_in_sample: NDArray[np.float64],
     series_names: tuple[str, ...],
     *,
     p: float = 0.99,
     portfolio_weights: ArrayLike | None = None,
     distribution: VaRDistribution = "empirical",
+    window: int | None = None,
+    df: float | None = None,
+    forecast: bool = False,
 ) -> VaRResult:
-    """Compute univariate or portfolio Value-at-Risk at confidence level ``p``."""
+    """Estimate signed return thresholds and tail means at confidence level p."""
     if not (0.0 < p < 1.0):
         raise ValueError("p must lie in (0, 1).")
-    if distribution not in ("empirical", "normal", "t"):
-        raise ValueError(f"Unsupported distribution: {distribution!r}. Choose 'empirical', 'normal', or 't'.")
+    if distribution not in ("empirical", "normal", "t", "fhs", "historical"):
+        raise ValueError(f"Unsupported distribution: {distribution!r}.")
+    if df is not None and (distribution != "t" or not np.isfinite(df) or df <= 2):
+        raise ValueError("df must be finite, greater than 2 and used with distribution='t'.")
+    if distribution in ("fhs", "historical"):
+        window = 1000 if window is None else window
+        available = len(data) if forecast else len(data) - 1
+        if not isinstance(window, (int, np.integer)) or not 1 <= window <= available:
+            raise ValueError(f"window must be an integer between 1 and {available}.")
+    elif window is not None:
+        raise ValueError("window requires distribution='fhs' or 'historical'.")
 
-    alpha_tail = 1.0 - p
-    n = H_t.shape[1]
+    alpha = 1.0 - p
+    w = None if portfolio_weights is None else np.asarray(portfolio_weights, dtype=np.float64).ravel()
+    if w is not None:
+        if w.size != data.shape[1] or not np.isfinite(w).all():
+            raise ValueError("portfolio_weights must have one finite entry per series.")
+        data = (data @ w)[:, None]
+        series_names = ("Portfolio",)
 
-    if portfolio_weights is None:
-        # Marginal standardized returns z_{t,j} = r_{t,j} / sqrt(H_{t,jj}),
-        # consistent with single-asset portfolio VaR (e.g. portfolio_weights=[0, 1]).
-        vol_in = np.sqrt(np.maximum(np.diagonal(H_t_in_sample, axis1=1, axis2=2), 1e-18))
-        z_marginal = data / vol_in
+    def volatility(cov: NDArray[np.float64]) -> NDArray[np.float64]:
+        variance = cov.diagonal(axis1=1, axis2=2) if w is None else (w @ cov @ w)[:, None]
+        return np.sqrt(np.maximum(variance, 0.0))
 
-        if distribution == "normal":
-            qtls = np.full(n, float(stats.norm.ppf(alpha_tail)), dtype=np.float64)
-        elif distribution == "empirical":
-            qtls = np.quantile(z_marginal, alpha_tail, axis=0)
-        else:
-            qtls = np.array(
-                [_student_t_unit_quantile(z_marginal[:, j], alpha_tail) for j in range(n)],
-                dtype=np.float64,
-            )
-        vol = np.sqrt(np.maximum(np.diagonal(H_t, axis1=1, axis2=2), 0.0))
-        var_vals = vol * qtls[None, :]
-        return VaRResult(
-            var=var_vals,
-            p=p,
-            distribution=distribution,
-            portfolio_weights=None,
-            quantiles=qtls,
-            series_names=series_names,
-        )
-
-    w = np.asarray(portfolio_weights, dtype=np.float64).ravel()
-    if w.size != n:
-        raise ValueError(f"portfolio_weights length ({w.size}) does not match number of series ({n}).")
-
-    # Portfolio conditional standard deviation: sqrt(w^T H_t w)
-    port_var_target = np.einsum("i,tij,j->t", w, H_t, w)
-    port_vol_target = np.sqrt(np.maximum(port_var_target, 0.0))
-
-    if distribution == "normal":
-        qtl = float(stats.norm.ppf(alpha_tail))
+    if distribution == "historical":
+        samples = data
+        vol = np.ones((len(Sig_t), data.shape[1]))
     else:
-        # True unit-variance standardized portfolio residuals: (r_t^T w) / sqrt(w^T H_t w)
-        port_ret_in = data @ w
-        port_vol_in = np.sqrt(np.maximum(np.einsum("i,tij,j->t", w, H_t_in_sample, w), 1e-18))
-        z_port = port_ret_in / port_vol_in
-        if distribution == "empirical":
-            qtl = float(np.quantile(z_port, alpha_tail))
-        else:
-            qtl = _student_t_unit_quantile(z_port, alpha_tail)
+        vol = volatility(Sig_t)
+        vol_in = volatility(Sig_t_in_sample) if forecast else vol
+        samples = data / np.maximum(vol_in, 1e-9)
 
-    var_vals = port_vol_target * qtl
-    return VaRResult(
-        var=var_vals,
-        p=p,
-        distribution=distribution,
-        portfolio_weights=w,
-        quantiles=np.array([qtl], dtype=np.float64),
-        series_names=("Portfolio",),
-    )
+    if window is not None and not forecast:
+        # The target return at i is never part of its own calibration window.
+        q = np.full_like(vol, np.nan)
+        e = np.full_like(vol, np.nan)
+        for i in range(window, len(data)):
+            q[i], e[i] = _empirical_tail(samples[i - window:i], alpha)
+    elif distribution in ("empirical", "fhs", "historical"):
+        q, e = _empirical_tail(samples if window is None else samples[-window:], alpha)
+    elif distribution == "t" and df is None:
+        # Preserve the BEKKs-style kurtosis match and Gaussian fallback.
+        kurt = stats.kurtosis(samples, axis=0, fisher=True, bias=True)
+        tails = [_parametric_tail(alpha, max(6 / k + 4, 4.001) if k > 1e-6 else None) for k in kurt]
+        q, e = np.asarray(tails).T
+    else:
+        q0, e0 = _parametric_tail(alpha, df)
+        q, e = np.full(data.shape[1], q0), np.full(data.shape[1], e0)
+
+    var, es = vol * q, vol * e
+    if w is not None:
+        var, es = var[:, 0], es[:, 0]
+    return VaRResult(var, es, p, distribution, w, q, series_names)
 
 
 def _kupiec_uc_test(hits: NDArray[np.bool_], alpha: float) -> tuple[float, float]:
@@ -517,16 +564,20 @@ def _kupiec_uc_test(hits: NDArray[np.bool_], alpha: float) -> tuple[float, float
     return lr, pval
 
 
-def _christoffersen_tests(hits: NDArray[np.bool_], alpha: float) -> tuple[float, float, float, float]:
+def _christoffersen_tests(
+    hits: NDArray[np.bool_], observed: NDArray[np.bool_], lr_uc: float
+) -> tuple[float, float, float, float]:
     """Christoffersen (1998) independence and conditional coverage LR tests."""
-    h = hits.astype(np.int64)
-    if h.size < 2:
+    # A missing forecast breaks the chain. Never join hits across a gap.
+    adjacent = observed[:-1] & observed[1:]
+    if not adjacent.any():
         return float("nan"), float("nan"), float("nan"), float("nan")
 
-    n00 = int(np.sum((h[:-1] == 0) & (h[1:] == 0)))
-    n01 = int(np.sum((h[:-1] == 0) & (h[1:] == 1)))
-    n10 = int(np.sum((h[:-1] == 1) & (h[1:] == 0)))
-    n11 = int(np.sum((h[:-1] == 1) & (h[1:] == 1)))
+    prev, curr = hits[:-1][adjacent], hits[1:][adjacent]
+    n00 = int(np.sum(~prev & ~curr))
+    n01 = int(np.sum(~prev & curr))
+    n10 = int(np.sum(prev & ~curr))
+    n11 = int(np.sum(prev & curr))
 
     n0 = n00 + n01
     n1 = n10 + n11
@@ -549,7 +600,6 @@ def _christoffersen_tests(hits: NDArray[np.bool_], alpha: float) -> tuple[float,
     lr_ind = max(0.0, float(-2.0 * (ll_ind - ll_markov)))
     p_ind = float(stats.chi2.sf(lr_ind, df=1))
 
-    lr_uc, _ = _kupiec_uc_test(hits, alpha)
     lr_cc = lr_uc + lr_ind
     p_cc = float(stats.chi2.sf(lr_cc, df=2))
     return lr_ind, p_ind, lr_cc, p_cc
@@ -557,7 +607,7 @@ def _christoffersen_tests(hits: NDArray[np.bool_], alpha: float) -> tuple[float,
 
 @dataclass
 class BacktestResult:
-    """Rolling-window Value-at-Risk backtesting results with Kupiec & Christoffersen tests."""
+    """Rolling VaR backtest with NaN forecasts and masked exceedances for failed windows."""
 
     var: NDArray[np.float64]
     out_of_sample_returns: NDArray[np.float64]
@@ -575,15 +625,27 @@ class BacktestResult:
     horizon: int
     distribution: VaRDistribution
     series_names: tuple[str, ...]
+    n_windows: int
+    n_converged: int
+
+    @property
+    def n_failed(self) -> int:
+        return self.n_windows - self.n_converged
+
+    @property
+    def convergence_rate(self) -> float:
+        return self.n_converged / self.n_windows
 
     def summary(self) -> str:
         sep = "=" * 72
+        n_scored = np.isfinite(self.var).sum() // len(self.series_names)
         lines = [
             sep,
             f"VaR Backtest Summary (p={self.p:.3f}, window={self.window_length}, "
             f"horizon={self.horizon}, dist={self.distribution})",
             sep,
-            f"Out-of-sample observations: {self.out_of_sample_returns.shape[0]} "
+            f"Converged windows: {self.n_converged}/{self.n_windows} ({self.convergence_rate:.1%})",
+            f"Scored observations: {n_scored}/{len(self.var)} "
             f"(expected hit rate: {self.expected_rate:.4f})",
             "-" * 72,
             f"{'Series':<18} {'HitRate':>9} {'Kupiec p':>11} {'Indep p':>11} {'CondCov p':>11}",
@@ -611,8 +673,8 @@ def backtest_bekk(
     max_iter: int = 50,
     crit: float = 1e-9,
 ) -> BacktestResult:
-    """Rolling-window VaR backtest using multi-threaded C++ estimation (GIL-free)."""
-    from pybekks.model import BEKKModel
+    """Exclude failed fits from coverage tests and raise RuntimeError if all windows fail."""
+    from pybekks.model import BEKKModel, _SingularDataError
 
     data = result.data
     n_obs, n_series = data.shape
@@ -632,15 +694,22 @@ def backtest_bekk(
 
     starts = list(range(0, n_out, horizon))
 
-    def _run_step(offset: int) -> tuple[NDArray[np.float64], bool]:
+    def _run_step(offset: int) -> NDArray[np.float64] | None:
         step_h = min(horizon, n_out - offset)
         window_data = data[offset : offset + window_length]
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            fit_w = BEKKModel(window_data, spec=result.spec).fit(max_iter=max_iter, crit=crit)
+        try:
+            fit_w = BEKKModel(window_data, spec=result.spec).fit(
+                max_iter=max_iter, crit=crit, warn_on_failure=False
+            )
+        except _SingularDataError:
+            return None
+        if not fit_w.valid or not fit_w.converged:
+            return None
         fc_w = forecast_bekk(fit_w, horizon=step_h, compute_ci=False)
         var_w = fc_w.var(p=p, portfolio_weights=w_arr, distribution=distribution)
-        return var_w.var, fit_w.valid
+        if not np.isfinite(var_w.var).all():
+            raise ValueError(f"Non-finite VaR forecast in rolling window at offset {offset}.")
+        return var_w.var
 
     if max_workers > 1:
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
@@ -648,17 +717,21 @@ def backtest_bekk(
     else:
         step_results = [_run_step(s) for s in starts]
 
-    chunks = [r[0] for r in step_results]
-    n_invalid = sum(1 for _, ok in step_results if not ok)
-    if n_invalid > 0:
+    n_failed = sum(chunk is None for chunk in step_results)
+    if n_failed == len(starts):
+        raise RuntimeError(f"No valid fit converged in any of the {n_failed} rolling backtest windows.")
+    if n_failed:
         warnings.warn(
-            f"{n_invalid} of {len(step_results)} rolling backtest windows failed to produce "
-            "a valid stationary BEKK fit.",
+            f"{n_failed} of {len(starts)} rolling backtest windows failed or did not converge "
+            "and were excluded from coverage tests.",
             UserWarning,
             stacklevel=2,
         )
 
-    var_oos = np.concatenate(chunks, axis=0)
+    var_oos = np.full((n_out, n_series) if w_arr is None else (n_out,), np.nan)
+    for offset, chunk in zip(starts, step_results):
+        if chunk is not None:
+            var_oos[offset : offset + horizon] = chunk
     if w_arr is None:
         ret_oos = data[window_length:]
         names = result.series_names
@@ -671,10 +744,11 @@ def backtest_bekk(
         ret_2d = ret_oos[:, None]
 
     exceedances_2d = ret_2d < var_2d
+    observed = np.isfinite(var_2d).all(axis=1)
     alpha = 1.0 - p
     k_cols = exceedances_2d.shape[1]
 
-    hit_rate = exceedances_2d.mean(axis=0)
+    hit_rate = exceedances_2d[observed].mean(axis=0)
     k_stat = np.empty(k_cols, dtype=np.float64)
     k_pval = np.empty(k_cols, dtype=np.float64)
     c_ind_s = np.empty(k_cols, dtype=np.float64)
@@ -683,8 +757,12 @@ def backtest_bekk(
     c_cc_p = np.empty(k_cols, dtype=np.float64)
 
     for j in range(k_cols):
-        k_stat[j], k_pval[j] = _kupiec_uc_test(exceedances_2d[:, j], alpha)
-        c_ind_s[j], c_ind_p[j], c_cc_s[j], c_cc_p[j] = _christoffersen_tests(exceedances_2d[:, j], alpha)
+        hits = exceedances_2d[:, j]
+        k_stat[j], k_pval[j] = _kupiec_uc_test(hits[observed], alpha)
+        c_ind_s[j], c_ind_p[j], c_cc_s[j], c_cc_p[j] = _christoffersen_tests(hits, observed, k_stat[j])
+
+    if not observed.all():
+        exceedances_2d = np.ma.array(exceedances_2d, mask=~np.isfinite(var_2d))
 
     return BacktestResult(
         var=var_oos,
@@ -703,6 +781,8 @@ def backtest_bekk(
         horizon=horizon,
         distribution=distribution,
         series_names=names,
+        n_windows=len(starts),
+        n_converged=len(starts) - n_failed,
     )
 
 
@@ -719,20 +799,20 @@ class PortmanteauResult:
 def portmanteau_test(result: BEKKResult, lags: int = 5) -> PortmanteauResult:
     """Hosking (1980) multivariate Portmanteau test for remaining conditional heteroskedasticity.
 
-    Tests ``vech(e_t e_t^T - I_N)`` for autocorrelation up to ``lags``.
+    Tests ``vech(z_t z_t^T - I_N)`` for autocorrelation up to ``lags``.
     Fixes the double-p-value and missing sample-size scaling bugs in R's ``BEKKs``.
     """
     if lags < 1:
         raise ValueError("lags must be >= 1.")
 
-    e = result.residuals
-    t_len, n = e.shape
+    z_t = result.z_t
+    t_len, n = z_t.shape
     if lags >= t_len:
         raise ValueError("lags must be smaller than the number of observations.")
 
-    # Build centered vech(e_t e_t^T) of shape (T, m) with m = N*(N+1)/2
+    # Build centered vech(z_t z_t^T) of shape (T, m) with m = N*(N+1)/2
     tril_r, tril_c = np.tril_indices(n)
-    y = e[:, tril_r] * e[:, tril_c]
+    y = z_t[:, tril_r] * z_t[:, tril_c]
     y = y - y.mean(axis=0, keepdims=True)
     m = y.shape[1]
 

@@ -47,13 +47,28 @@ returns = np.random.default_rng(42).standard_normal((2000, 2))
 fit = bekk_fit(returns, BEKKSpec("bekk"), qml_se=True)
 
 print(fit.summary())
-print(fit.H_t[-1])                  # Last fitted covariance matrix Σₜ
-print(fit.forecast(horizon=5).H_t)  # Next five covariance matrices
+print(fit.Sig_t[-1])                  # Last fitted covariance matrix Σₜ
+print(fit.forecast(horizon=5).Sig_t)  # Next five covariance matrices
 ```
+
+Under the zero-mean model, `fit.eps_t` contains the input returns εₜ and `fit.z_t` their Cholesky-standardized values. The suffix `_tstat` denotes coefficient t-statistics, as in `fit.A_tstat`.
 
 Estimation uses Gaussian quasi-maximum likelihood with analytical scores and BHHH optimization. Set `qml_se=True` for robust standard errors based on the analytical Hessian.
 
-Fitted models also support simulation, volatility impulse responses, portfolio Value-at-Risk, rolling backtests and residual diagnostics.
+## Value-at-Risk and Expected Shortfall
+
+```python
+options = dict(p=0.99, portfolio_weights=[0.5, 0.5], distribution="fhs", window=1000)
+history = fit.var(**options)
+tomorrow = fit.forecast(horizon=1).es(**options)
+print(tomorrow.var_loss[0], tomorrow.es_loss[0])
+```
+
+Both `var()` and `es()` return both measures. Use `.var` and `.es` for signed returns and `.var_loss` and `.es_loss` for losses. Omit weights for per-asset results.
+
+`"fhs"` filters returns by conditional volatility. `"historical"` uses raw returns. Both use the previous 1,000 observations by default and leave the initial window as NaN. In-sample parameters still use the full fit. Other choices are `"normal"`, unit-variance Student-t (`"t"`, optional `df > 2`) and `"empirical"` (default, all fitted standardized returns).
+
+Fitted models also support simulation, volatility impulse responses, rolling VaR backtests and residual diagnostics.
 
 ## Development
 

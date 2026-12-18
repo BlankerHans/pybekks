@@ -52,7 +52,7 @@ std::vector<ParamMeta> build_param_meta(int n, ModelType type, bool asymmetric) 
     return meta;
 }
 
-/// Add (Delta^T M + M^T Delta) where Delta = e_r e_c^T, given MG = M^T = G^T H (i.e. sym(Delta^T * MG)).
+/// Add (Delta^T M + M^T Delta) where Delta = e_r e_c^T, given MG = M^T = G^T Sig (i.e. sym(Delta^T * MG)).
 /// Specifically computes out += Delta^T * Z + Z^T * Delta for any Z (n x n), where Delta = e_r e_c^T.
 /// Note: (Delta^T * Z)(c, j) = Z(r, j), and its transpose adds to (j, c).
 inline void add_sym_delta_t_Z(int r, int c, const Eigen::MatrixXd& Z, Eigen::MatrixXd& out) {
@@ -103,7 +103,7 @@ inline std::size_t pair_idx(int k, int l, int p) noexcept {
            + static_cast<std::size_t>(l - k);
 }
 
-/// Whether E_{t,k,l} = d^2 H_t / (dtheta_k dtheta_l) can ever be non-zero.
+/// Whether E_{t,k,l} = d^2 Sig_t / (dtheta_k dtheta_l) can ever be non-zero.
 bool pair_has_second_deriv(const ParamMeta& mk, const ParamMeta& ml, ModelType type) noexcept {
     if (type == ModelType::Scalar) {
         if (mk.kind == ParamKind::C && ml.kind == ParamKind::C) return true;
@@ -157,8 +157,8 @@ Eigen::MatrixXd hessian(
         }
     }
 
-    // State at t = 0: H_0 = (r^T r) / T is constant => D_{0,k} = 0 and E_{0,k,l} = 0
-    Eigen::MatrixXd H = (r.transpose() * r) / static_cast<double>(T);
+    // State at t = 0: Sig_0 = (r^T r) / T is constant => D_{0,k} = 0 and E_{0,k,l} = 0
+    Eigen::MatrixXd Sig = (r.transpose() * r) / static_cast<double>(T);
     std::vector<Eigen::MatrixXd> D(static_cast<std::size_t>(p), Eigen::MatrixXd::Zero(n, n));
     std::vector<Eigen::MatrixXd> D_next(static_cast<std::size_t>(p), Eigen::MatrixXd::Zero(n, n));
     std::vector<Eigen::MatrixXd> E(n_pairs);
@@ -169,17 +169,17 @@ Eigen::MatrixXd hessian(
     }
 
     // Per-step caches for O(p^2 * n^2) accumulation of d^2 ell_t / dtheta_k dtheta_l
-    std::vector<Eigen::MatrixXd> W(static_cast<std::size_t>(p), Eigen::MatrixXd(n, n));  // H^{-1} D_k
+    std::vector<Eigen::MatrixXd> W(static_cast<std::size_t>(p), Eigen::MatrixXd(n, n));  // Sig^{-1} D_k
     std::vector<Eigen::VectorXd> u(static_cast<std::size_t>(p), Eigen::VectorXd(n));     // D_k v_t
-    std::vector<Eigen::VectorXd> Hu(static_cast<std::size_t>(p), Eigen::VectorXd(n));    // H^{-1} D_k v_t
+    std::vector<Eigen::VectorXd> Sig_inv_u(static_cast<std::size_t>(p), Eigen::VectorXd(n));    // Sig^{-1} D_k v_t
     std::vector<Eigen::MatrixXd> D_prev_G(static_cast<std::size_t>(p), Eigen::MatrixXd(n, n));  // D_{t-1,k} * G
 
-    Eigen::MatrixXd H_inv(n, n);
+    Eigen::MatrixXd Sig_inv(n, n);
     Eigen::MatrixXd M_t(n, n);
     Eigen::MatrixXd X_prev(n, n);
     Eigen::MatrixXd X_A(n, n);
     Eigen::MatrixXd X_B(n, n);
-    Eigen::MatrixXd H_G(n, n);
+    Eigen::MatrixXd Sig_G(n, n);
     Eigen::MatrixXd tmp_nn(n, n);
     Eigen::VectorXd rt(n);
     Eigen::VectorXd v(n);
@@ -232,14 +232,14 @@ Eigen::MatrixXd hessian(
                         if (ind) Dk.noalias() += X_prev;
                         break;
                     case ParamKind::G:
-                        Dk.noalias() += H;
+                        Dk.noalias() += Sig;
                         break;
                 }
             }
 
-            // 3. Update H_t
+            // 3. Update Sig_t
             const double arch_w = m.a_scalar + (ind ? m.b_scalar : 0.0);
-            H = CC + arch_w * X_prev + m.g_scalar * H;
+            Sig = CC + arch_w * X_prev + m.g_scalar * Sig;
         } else {
             // Matrix BEKK (Full or Diagonal)
             // Precompute D_{t-1,k} * G once per k for (k, G) and (G, G) cross terms
@@ -247,7 +247,7 @@ Eigen::MatrixXd hessian(
                 D_prev_G[static_cast<std::size_t>(k)].noalias() = D[static_cast<std::size_t>(k)] * m.G;
             }
 
-            // 1. Update second derivatives E_{t,k,l} using D_{t-1} and H_{t-1}
+            // 1. Update second derivatives E_{t,k,l} using D_{t-1} and Sig_{t-1}
             for (int k = 0; k < p; ++k) {
                 const auto& mk = meta[k];
                 for (int l = k; l < p; ++l) {
@@ -278,7 +278,7 @@ Eigen::MatrixXd hessian(
                         add_sym_delta_t_Z(ml.row, ml.col, D_prev_G[static_cast<std::size_t>(k)], Ekl);
                     }
                     if (mk.kind == ParamKind::G && ml.kind == ParamKind::G) {
-                        add_sym_delta_t_X_delta(mk.row, mk.col, ml.row, ml.col, H, 1.0, Ekl);
+                        add_sym_delta_t_X_delta(mk.row, mk.col, ml.row, ml.col, Sig, 1.0, Ekl);
                     }
                 }
             }
@@ -288,7 +288,7 @@ Eigen::MatrixXd hessian(
             if (ind) {
                 X_B.noalias() = X_prev * m.B;
             }
-            H_G.noalias() = H * m.G;
+            Sig_G.noalias() = Sig * m.G;
 
             for (int k = 0; k < p; ++k) {
                 const auto& mk = meta[k];
@@ -308,38 +308,38 @@ Eigen::MatrixXd hessian(
                         }
                         break;
                     case ParamKind::G:
-                        add_sym_delta_t_Z(mk.row, mk.col, H_G, Dk_next);
+                        add_sym_delta_t_Z(mk.row, mk.col, Sig_G, Dk_next);
                         break;
                 }
             }
             D.swap(D_next);
 
-            // 3. Update H_t
-            H.noalias() = CC + At * X_A + Gt * H_G;
+            // 3. Update Sig_t
+            Sig.noalias() = CC + At * X_A + Gt * Sig_G;
             if (ind) {
-                H.noalias() += Bt * X_B;
+                Sig.noalias() += Bt * X_B;
             }
         }
 
         // 4. Accumulate Hessian contribution for observation t:
         //    d^2 ell_t / (dtheta_k dtheta_l) =
-        //        -0.5 * tr(M_t E_{t,k,l}) + 0.5 * tr(W_k W_l) - u_k^T (H^{-1} u_l)
+        //        -0.5 * tr(M_t E_{t,k,l}) + 0.5 * tr(W_k W_l) - u_k^T (Sig^{-1} u_l)
         rt = r.row(t).transpose();
-        llt.compute(H);
+        llt.compute(Sig);
         if (llt.info() == Eigen::Success) {
-            H_inv = llt.solve(eye_n);
+            Sig_inv = llt.solve(eye_n);
             v = llt.solve(rt);
         } else {
-            H_inv = robust_sym_inv(H);
-            v.noalias() = H_inv * rt;
+            Sig_inv = robust_sym_inv(Sig);
+            v.noalias() = Sig_inv * rt;
         }
-        M_t.noalias() = H_inv - v * v.transpose();
+        M_t.noalias() = Sig_inv - v * v.transpose();
 
         for (int k = 0; k < p; ++k) {
             const auto& Dk = D[static_cast<std::size_t>(k)];
-            W[static_cast<std::size_t>(k)].noalias() = H_inv * Dk;
+            W[static_cast<std::size_t>(k)].noalias() = Sig_inv * Dk;
             u[static_cast<std::size_t>(k)].noalias() = Dk * v;
-            Hu[static_cast<std::size_t>(k)].noalias() = H_inv * u[static_cast<std::size_t>(k)];
+            Sig_inv_u[static_cast<std::size_t>(k)].noalias() = Sig_inv * u[static_cast<std::size_t>(k)];
         }
 
         for (int k = 0; k < p; ++k) {
@@ -349,7 +349,7 @@ Eigen::MatrixXd hessian(
                 const std::size_t idx = pair_idx(k, l, p);
                 const double term_E = active_pair[idx] ? (-0.5 * (M_t.cwiseProduct(E[idx])).sum()) : 0.0;
                 const double term_W = 0.5 * (Wk.cwiseProduct(W[static_cast<std::size_t>(l)].transpose())).sum();
-                const double term_u = -uk.dot(Hu[static_cast<std::size_t>(l)]);
+                const double term_u = -uk.dot(Sig_inv_u[static_cast<std::size_t>(l)]);
                 hess_ll(k, l) += term_E + term_W + term_u;
             }
         }

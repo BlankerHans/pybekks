@@ -61,24 +61,24 @@ void add_symmetrized_left_kron_diag(const Eigen::MatrixXd& X, Eigen::MatrixXd& o
 }
 
 /// Constant d vec(C C^T) / d vech(C)^T of shape (n^2, n*(n+1)/2).
-Eigen::MatrixXd build_dHdc_const(const Eigen::MatrixXd& C) {
+Eigen::MatrixXd build_dSig_dC_const(const Eigen::MatrixXd& C) {
     const Eigen::Index n = C.rows();
     const Eigen::Index n2 = n * n;
     const Eigen::Index nc = n * (n + 1) / 2;
-    Eigen::MatrixXd dHdc = Eigen::MatrixXd::Zero(n2, nc);
+    Eigen::MatrixXd dSig_dC = Eigen::MatrixXd::Zero(n2, nc);
 
     Eigen::Index param_idx = 0;
     for (Eigen::Index c = 0; c < n; ++c) {
         for (Eigen::Index r = c; r < n; ++r) {
             for (Eigen::Index j = 0; j < n; ++j) {
                 const double val = C(j, c);
-                dHdc(j * n + r, param_idx) += val;
-                dHdc(r * n + j, param_idx) += val;
+                dSig_dC(j * n + r, param_idx) += val;
+                dSig_dC(r * n + j, param_idx) += val;
             }
             ++param_idx;
         }
     }
-    return dHdc;
+    return dSig_dC;
 }
 
 void validate_inputs(
@@ -110,9 +110,9 @@ void validate_inputs(
     }
 }
 
-/// Compute symmetric matrix square root H^{1/2} via eigendecomposition.
-Eigen::MatrixXd sym_sqrt_mat(const Eigen::MatrixXd& H) {
-    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(H);
+/// Compute symmetric matrix square root Sig^{1/2} via eigendecomposition.
+Eigen::MatrixXd sym_sqrt_mat(const Eigen::MatrixXd& Sig) {
+    Eigen::SelfAdjointEigenSolver<Eigen::MatrixXd> es(Sig);
     if (es.info() != Eigen::Success) {
         throw std::runtime_error("Eigendecomposition failed in symmetric matrix square root.");
     }
@@ -120,7 +120,7 @@ Eigen::MatrixXd sym_sqrt_mat(const Eigen::MatrixXd& H) {
     return es.eigenvectors() * sqrt_evals.asDiagonal() * es.eigenvectors().transpose();
 }
 
-/// Compute unconditional covariance matrix E[H_t] for simulation initialization.
+/// Compute unconditional covariance matrix E[Sig_t] for simulation initialization.
 Eigen::MatrixXd unconditional_covariance(
     const BekkMatrices& m,
     int n,
@@ -137,23 +137,23 @@ Eigen::MatrixXd unconditional_covariance(
         return CC / denom;
     }
     if (type == ModelType::Diagonal) {
-        // Entrywise: H_{ij} = CC_{ij} / (1 - a_i a_j - expected_signs * b_i b_j - g_i g_j)
+        // Entrywise: Sig_{ij} = CC_{ij} / (1 - a_i a_j - expected_signs * b_i b_j - g_i g_j)
         const Eigen::VectorXd a = m.A.diagonal();
         const Eigen::VectorXd g = m.G.diagonal();
         const Eigen::VectorXd b = m.B.diagonal();
-        Eigen::MatrixXd H0(n, n);
+        Eigen::MatrixXd Sig0(n, n);
         for (int j = 0; j < n; ++j) {
             for (int i = 0; i < n; ++i) {
                 const double denom = 1.0 - a(i) * a(j) - expected_signs * b(i) * b(j) - g(i) * g(j);
                 if (!(denom > 0.0)) {
                     throw std::invalid_argument("Diagonal BEKK parameters are not covariance stationary.");
                 }
-                H0(i, j) = CC(i, j) / denom;
+                Sig0(i, j) = CC(i, j) / denom;
             }
         }
-        return H0;
+        return Sig0;
     }
-    // Full BEKK: vec(H) = (I - (A kron A)^T - E[I]*(B kron B)^T - (G kron G)^T)^{-1} vec(CC)
+    // Full BEKK: vec(Sig) = (I - (A kron A)^T - E[I]*(B kron B)^T - (G kron G)^T)^{-1} vec(CC)
     const int n2 = n * n;
     Eigen::MatrixXd M = Eigen::MatrixXd::Identity(n2, n2)
                         - kronecker(m.A, m.A).transpose()
@@ -162,10 +162,10 @@ Eigen::MatrixXd unconditional_covariance(
         M -= expected_signs * kronecker(m.B, m.B).transpose();
     }
     Eigen::Map<const Eigen::VectorXd> vec_cc(CC.data(), n2);
-    const Eigen::VectorXd vec_h0 = M.fullPivLu().solve(vec_cc);
-    Eigen::MatrixXd H0 = Eigen::Map<const Eigen::MatrixXd>(vec_h0.data(), n, n);
+    const Eigen::VectorXd vec_sig0 = M.fullPivLu().solve(vec_cc);
+    Eigen::MatrixXd Sig0 = Eigen::Map<const Eigen::MatrixXd>(vec_sig0.data(), n, n);
     // Symmetrize to guard against floating-point asymmetry
-    return 0.5 * (H0 + H0.transpose());
+    return 0.5 * (Sig0 + Sig0.transpose());
 }
 
 }  // namespace
@@ -409,7 +409,7 @@ double loglike(
                                          ? Eigen::MatrixXd(m.G.diagonal() * m.G.diagonal().transpose())
                                          : Eigen::MatrixXd();
 
-    Eigen::MatrixXd H = (r.transpose() * r) / static_cast<double>(T);
+    Eigen::MatrixXd Sig = (r.transpose() * r) / static_cast<double>(T);
     Eigen::MatrixXd tmp(n, n);
     Eigen::VectorXd rt(n);
     Eigen::VectorXd z(n);
@@ -420,7 +420,7 @@ double loglike(
 
     auto accumulate_llv = [&](Eigen::Index t) -> bool {
         rt = r.row(t).transpose();
-        llt.compute(H);
+        llt.compute(Sig);
         if (llt.info() == Eigen::Success) {
             const auto& L = llt.matrixL();
             double log_det = 0.0;
@@ -431,12 +431,12 @@ double loglike(
             llv += 2.0 * log_det + z.squaredNorm();
             return true;
         }
-        const double det = H.determinant();
+        const double det = Sig.determinant();
         if (!(det > 0.0) || !std::isfinite(det)) {
             return false;
         }
-        const Eigen::MatrixXd H_inv = robust_sym_inv(H);
-        llv += std::log(det) + rt.dot(H_inv * rt);
+        const Eigen::MatrixXd Sig_inv = robust_sym_inv(Sig);
+        llv += std::log(det) + rt.dot(Sig_inv * rt);
         return true;
     };
 
@@ -451,23 +451,23 @@ double loglike(
         if (type == ModelType::Scalar) {
             const double arch_w = m.a_scalar + (ind ? m.b_scalar : 0.0);
             rt = r_prev.transpose();
-            H = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * H;
+            Sig = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * Sig;
         } else if (type == ModelType::Diagonal) {
             rt = r_prev.transpose();
             z = a_diag.cwiseProduct(rt);
-            H = CC + z * z.transpose() + gg_outer.cwiseProduct(H);
+            Sig = CC + z * z.transpose() + gg_outer.cwiseProduct(Sig);
             if (ind) {
                 zb = b_diag.cwiseProduct(rt);
-                H.noalias() += zb * zb.transpose();
+                Sig.noalias() += zb * zb.transpose();
             }
         } else {
             rt = r_prev.transpose();
             z.noalias() = At * rt;
-            tmp.noalias() = Gt * H;
-            H.noalias() = CC + z * z.transpose() + tmp * m.G;
+            tmp.noalias() = Gt * Sig;
+            Sig.noalias() = CC + z * z.transpose() + tmp * m.G;
             if (ind) {
                 zb.noalias() = Bt * rt;
-                H.noalias() += zb * zb.transpose();
+                Sig.noalias() += zb * zb.transpose();
             }
         }
 
@@ -502,7 +502,7 @@ Eigen::MatrixXd score(
     const Eigen::MatrixXd Bt = m.B.transpose();
     const Eigen::MatrixXd Gt = m.G.transpose();
 
-    const Eigen::MatrixXd dHdc_const = build_dHdc_const(m.C);
+    const Eigen::MatrixXd dSig_dC_const = build_dSig_dC_const(m.C);
 
     // Block column counts for A, B, G
     const int na = (type == ModelType::Full) ? n2 : (type == ModelType::Diagonal ? n : 1);
@@ -519,20 +519,20 @@ Eigen::MatrixXd score(
 
     Eigen::MatrixXd gradients = Eigen::MatrixXd::Zero(T, p);
 
-    Eigen::MatrixXd H = (r.transpose() * r) / static_cast<double>(T);
-    Eigen::MatrixXd dHdc = legacy_t0_c_deriv ? dHdc_const : Eigen::MatrixXd::Zero(n2, nc);
-    Eigen::MatrixXd dHda = Eigen::MatrixXd::Zero(n2, na);
-    Eigen::MatrixXd dHdb = asymmetric ? Eigen::MatrixXd::Zero(n2, nb) : Eigen::MatrixXd();
-    Eigen::MatrixXd dHdg = Eigen::MatrixXd::Zero(n2, ng);
+    Eigen::MatrixXd Sig = (r.transpose() * r) / static_cast<double>(T);
+    Eigen::MatrixXd dSig_dC = legacy_t0_c_deriv ? dSig_dC_const : Eigen::MatrixXd::Zero(n2, nc);
+    Eigen::MatrixXd dSig_dA = Eigen::MatrixXd::Zero(n2, na);
+    Eigen::MatrixXd dSig_dB = asymmetric ? Eigen::MatrixXd::Zero(n2, nb) : Eigen::MatrixXd();
+    Eigen::MatrixXd dSig_dG = Eigen::MatrixXd::Zero(n2, ng);
 
     // Workspaces
-    Eigen::MatrixXd H_inv(n, n);
+    Eigen::MatrixXd Sig_inv(n, n);
     Eigen::MatrixXd M_t(n, n);
     Eigen::MatrixXd X_mat(n, n);
-    Eigen::MatrixXd dHdc_next(n2, nc);
-    Eigen::MatrixXd dHda_next(n2, na);
-    Eigen::MatrixXd dHdb_next = asymmetric ? Eigen::MatrixXd(n2, nb) : Eigen::MatrixXd();
-    Eigen::MatrixXd dHdg_next(n2, ng);
+    Eigen::MatrixXd dSig_dC_next(n2, nc);
+    Eigen::MatrixXd dSig_dA_next(n2, na);
+    Eigen::MatrixXd dSig_dB_next = asymmetric ? Eigen::MatrixXd(n2, nb) : Eigen::MatrixXd();
+    Eigen::MatrixXd dSig_dG_next(n2, ng);
     Eigen::VectorXd rt(n);
     Eigen::VectorXd v(n);
     Eigen::VectorXd tmp_v(n);
@@ -548,24 +548,24 @@ Eigen::MatrixXd score(
 
     auto compute_score_row = [&](Eigen::Index t) {
         rt = r.row(t).transpose();
-        llt.compute(H);
+        llt.compute(Sig);
         if (llt.info() == Eigen::Success) {
-            H_inv = llt.solve(eye_n);
+            Sig_inv = llt.solve(eye_n);
             v = llt.solve(rt);
         } else {
-            H_inv = robust_sym_inv(H);
-            v.noalias() = H_inv * rt;
+            Sig_inv = robust_sym_inv(Sig);
+            v.noalias() = Sig_inv * rt;
         }
-        M_t.noalias() = H_inv - v * v.transpose();
+        M_t.noalias() = Sig_inv - v * v.transpose();
         Eigen::Map<const Eigen::RowVectorXd> m_vec(M_t.data(), n2);
 
-        gradients.row(t).segment(0, nc).noalias() = -0.5 * (m_vec * dHdc);
-        gradients.row(t).segment(nc, na).noalias() = -0.5 * (m_vec * dHda);
+        gradients.row(t).segment(0, nc).noalias() = -0.5 * (m_vec * dSig_dC);
+        gradients.row(t).segment(nc, na).noalias() = -0.5 * (m_vec * dSig_dA);
         if (asymmetric) {
-            gradients.row(t).segment(nc + na, nb).noalias() = -0.5 * (m_vec * dHdb);
-            gradients.row(t).segment(nc + na + nb, ng).noalias() = -0.5 * (m_vec * dHdg);
+            gradients.row(t).segment(nc + na, nb).noalias() = -0.5 * (m_vec * dSig_dB);
+            gradients.row(t).segment(nc + na + nb, ng).noalias() = -0.5 * (m_vec * dSig_dG);
         } else {
-            gradients.row(t).segment(nc + na, ng).noalias() = -0.5 * (m_vec * dHdg);
+            gradients.row(t).segment(nc + na, ng).noalias() = -0.5 * (m_vec * dSig_dG);
         }
     };
 
@@ -581,80 +581,80 @@ Eigen::MatrixXd score(
             rt = r_prev.transpose();
             X_mat.noalias() = rt * rt.transpose();
             Eigen::Map<const Eigen::VectorXd> vec_x(X_mat.data(), n2);
-            Eigen::Map<const Eigen::VectorXd> vec_h(H.data(), n2);
+            Eigen::Map<const Eigen::VectorXd> vec_sig(Sig.data(), n2);
 
-            dHdc = dHdc_const + m.g_scalar * dHdc;
-            dHda = vec_x + m.g_scalar * dHda;
+            dSig_dC = dSig_dC_const + m.g_scalar * dSig_dC;
+            dSig_dA = vec_x + m.g_scalar * dSig_dA;
             if (asymmetric) {
                 if (ind) {
-                    dHdb = vec_x + m.g_scalar * dHdb;
+                    dSig_dB = vec_x + m.g_scalar * dSig_dB;
                 } else {
-                    dHdb *= m.g_scalar;
+                    dSig_dB *= m.g_scalar;
                 }
             }
-            dHdg = vec_h + m.g_scalar * dHdg;
+            dSig_dG = vec_sig + m.g_scalar * dSig_dG;
 
             const double arch_w = m.a_scalar + (ind ? m.b_scalar : 0.0);
-            H = CC + arch_w * X_mat + m.g_scalar * H;
+            Sig = CC + arch_w * X_mat + m.g_scalar * Sig;
         } else if (type == ModelType::Diagonal) {
             rt = r_prev.transpose();
 
             // Propagate via entrywise multiplication by vec(g g^T)
-            dHdc = dHdc_const + (dHdc.array().colwise() * gg_diag_vec.array()).matrix();
+            dSig_dC = dSig_dC_const + (dSig_dC.array().colwise() * gg_diag_vec.array()).matrix();
 
             tmp_v = a_diag.cwiseProduct(rt);
             X_mat.noalias() = tmp_v * r_prev;
-            dHda = dHda.array().colwise() * gg_diag_vec.array();
-            add_symmetrized_left_kron_diag(X_mat, dHda);
+            dSig_dA = dSig_dA.array().colwise() * gg_diag_vec.array();
+            add_symmetrized_left_kron_diag(X_mat, dSig_dA);
 
             if (asymmetric) {
-                dHdb = dHdb.array().colwise() * gg_diag_vec.array();
+                dSig_dB = dSig_dB.array().colwise() * gg_diag_vec.array();
                 if (ind) {
                     tmp_vb = b_diag.cwiseProduct(rt);
                     X_mat.noalias() = tmp_vb * r_prev;
-                    add_symmetrized_left_kron_diag(X_mat, dHdb);
+                    add_symmetrized_left_kron_diag(X_mat, dSig_dB);
                 }
             }
 
-            X_mat = m.G.diagonal().asDiagonal() * H;
-            dHdg = dHdg.array().colwise() * gg_diag_vec.array();
-            add_symmetrized_left_kron_diag(X_mat, dHdg);
+            X_mat = m.G.diagonal().asDiagonal() * Sig;
+            dSig_dG = dSig_dG.array().colwise() * gg_diag_vec.array();
+            add_symmetrized_left_kron_diag(X_mat, dSig_dG);
 
-            H = CC + tmp_v * tmp_v.transpose() + gg_outer.cwiseProduct(H);
+            Sig = CC + tmp_v * tmp_v.transpose() + gg_outer.cwiseProduct(Sig);
             if (ind) {
-                H.noalias() += tmp_vb * tmp_vb.transpose();
+                Sig.noalias() += tmp_vb * tmp_vb.transpose();
             }
         } else {
             rt = r_prev.transpose();
 
-            dHdc_next.noalias() = GGt * dHdc;
-            dHdc_next += dHdc_const;
-            dHdc.swap(dHdc_next);
+            dSig_dC_next.noalias() = GGt * dSig_dC;
+            dSig_dC_next += dSig_dC_const;
+            dSig_dC.swap(dSig_dC_next);
 
             tmp_v.noalias() = At * rt;
             X_mat.noalias() = tmp_v * r_prev;
-            dHda_next.noalias() = GGt * dHda;
-            add_symmetrized_left_kron_full(X_mat, dHda_next);
-            dHda.swap(dHda_next);
+            dSig_dA_next.noalias() = GGt * dSig_dA;
+            add_symmetrized_left_kron_full(X_mat, dSig_dA_next);
+            dSig_dA.swap(dSig_dA_next);
 
             if (asymmetric) {
-                dHdb_next.noalias() = GGt * dHdb;
+                dSig_dB_next.noalias() = GGt * dSig_dB;
                 if (ind) {
                     tmp_vb.noalias() = Bt * rt;
                     X_mat.noalias() = tmp_vb * r_prev;
-                    add_symmetrized_left_kron_full(X_mat, dHdb_next);
+                    add_symmetrized_left_kron_full(X_mat, dSig_dB_next);
                 }
-                dHdb.swap(dHdb_next);
+                dSig_dB.swap(dSig_dB_next);
             }
 
-            X_mat.noalias() = Gt * H;
-            dHdg_next.noalias() = GGt * dHdg;
-            add_symmetrized_left_kron_full(X_mat, dHdg_next);
-            dHdg.swap(dHdg_next);
+            X_mat.noalias() = Gt * Sig;
+            dSig_dG_next.noalias() = GGt * dSig_dG;
+            add_symmetrized_left_kron_full(X_mat, dSig_dG_next);
+            dSig_dG.swap(dSig_dG_next);
 
-            H.noalias() = CC + tmp_v * tmp_v.transpose() + X_mat * m.G;
+            Sig.noalias() = CC + tmp_v * tmp_v.transpose() + X_mat * m.G;
             if (ind) {
-                H.noalias() += tmp_vb * tmp_vb.transpose();
+                Sig.noalias() += tmp_vb * tmp_vb.transpose();
             }
         }
 
@@ -700,7 +700,10 @@ BhhResult bhh(
     res.likelihood_history.reserve(static_cast<std::size_t>(max_iter) + 1);
     res.likelihood_history.push_back(current_lik);
 
-    if (!init_valid || current_lik <= kInvalidLogLike * 0.5) {
+    if (init_valid && (!std::isfinite(current_lik) || current_lik == kInvalidLogLike)) {
+        throw std::invalid_argument("Cannot evaluate the initial likelihood. Check the rank and scale of the data.");
+    }
+    if (!init_valid) {
         // Never claim convergence when starting parameters are already invalid
         res.theta = std::move(theta);
         res.se = Eigen::VectorXd::Constant(res.theta.size(), std::numeric_limits<double>::quiet_NaN());
@@ -731,40 +734,37 @@ BhhResult bhh(
         double best_lik = current_lik;
         Eigen::VectorXd best_theta = theta;
         Eigen::VectorXd candidate(theta.size());
-        bool improved = false;
+        const int n_scalar = asymmetric ? 3 : 2;
 
         for (std::size_t idx = 0; idx + 1 < kSteps.size(); ++idx) {
             candidate.noalias() = theta + (kBaseStep * kSteps[idx]) * direction;
+            if (type == ModelType::Scalar) {
+                // A coefficient approaching zero must not block steps in the other parameters.
+                candidate.tail(n_scalar) = candidate.tail(n_scalar).cwiseMax(std::numeric_limits<double>::epsilon());
+            }
             const double cand_lik = loglike(candidate, r, type, asymmetric, signs);
-            if (cand_lik > best_lik) {
+            if (std::isfinite(cand_lik) && cand_lik != kInvalidLogLike && cand_lik > best_lik) {
                 best_lik = cand_lik;
                 best_theta = candidate;
-                improved = true;
             }
         }
 
         ++iter;
 
         const double denom = std::max(std::fabs(current_lik), 1e-12);
-        const double rel_improv = (best_lik - current_lik) * (best_lik - current_lik) / denom;
+        const double tol = std::sqrt(crit * denom);
+        const double improvement = best_lik - current_lik;
+        // A constrained line search can give a tiny gain far from a stationary point.
+        // Also check the gain predicted by the unconstrained BHHH quadratic model.
+        const double predicted_gain = 0.5 * score_sum.dot(direction);
+        converged = improvement < tol && predicted_gain >= 0.0 && predicted_gain < tol;
 
         theta = best_theta;
         current_lik = best_lik;
         res.likelihood_history.push_back(current_lik);
 
-        if (!improved) {
-            // Distinguish genuine stationary point from failed line search
-            const double step_norm = direction.norm();
-            const double grad_rel = score_sum.norm() / denom;
-            if (step_norm < 1e-5 || grad_rel < 1e-4) {
-                converged = true;
-            } else {
-                // Line search could not find an improving step; stop without claiming convergence
-                converged = false;
-                break;
-            }
-        } else if (rel_improv < crit) {
-            converged = true;
+        if (improvement == 0.0) {
+            break;
         }
     }
 
@@ -819,10 +819,10 @@ FilterResult filter(
                                          : Eigen::MatrixXd();
 
     FilterResult out;
-    out.H_flat = Eigen::MatrixXd::Zero(T, n2);
+    out.Sig_flat = Eigen::MatrixXd::Zero(T, n2);
     out.residuals = Eigen::MatrixXd::Zero(T, n);
 
-    Eigen::MatrixXd H = (r.transpose() * r) / static_cast<double>(T);
+    Eigen::MatrixXd Sig = (r.transpose() * r) / static_cast<double>(T);
     Eigen::MatrixXd tmp(n, n);
     Eigen::VectorXd rt(n);
     Eigen::VectorXd z(n);
@@ -830,8 +830,8 @@ FilterResult filter(
     Eigen::LLT<Eigen::MatrixXd> llt(n);
 
     auto store_step = [&](Eigen::Index t) {
-        out.H_flat.row(t) = Eigen::Map<const Eigen::RowVectorXd>(H.data(), n2);
-        llt.compute(H);
+        out.Sig_flat.row(t) = Eigen::Map<const Eigen::RowVectorXd>(Sig.data(), n2);
+        llt.compute(Sig);
         if (llt.info() == Eigen::Success) {
             out.residuals.row(t) = llt.matrixL().solve(r.row(t).transpose()).transpose();
         } else {
@@ -848,21 +848,21 @@ FilterResult filter(
 
         if (type == ModelType::Scalar) {
             const double arch_w = m.a_scalar + (ind ? m.b_scalar : 0.0);
-            H = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * H;
+            Sig = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * Sig;
         } else if (type == ModelType::Diagonal) {
             z = a_diag.cwiseProduct(rt);
-            H = CC + z * z.transpose() + gg_outer.cwiseProduct(H);
+            Sig = CC + z * z.transpose() + gg_outer.cwiseProduct(Sig);
             if (ind) {
                 zb = b_diag.cwiseProduct(rt);
-                H.noalias() += zb * zb.transpose();
+                Sig.noalias() += zb * zb.transpose();
             }
         } else {
             z.noalias() = At * rt;
-            tmp.noalias() = Gt * H;
-            H.noalias() = CC + z * z.transpose() + tmp * m.G;
+            tmp.noalias() = Gt * Sig;
+            Sig.noalias() = CC + z * z.transpose() + tmp * m.G;
             if (ind) {
                 zb.noalias() = Bt * rt;
-                H.noalias() += zb * zb.transpose();
+                Sig.noalias() += zb * zb.transpose();
             }
         }
         store_step(t);
@@ -900,17 +900,17 @@ SimResult simulate(
                                          ? Eigen::MatrixXd(m.G.diagonal() * m.G.diagonal().transpose())
                                          : Eigen::MatrixXd();
 
-    Eigen::MatrixXd H = unconditional_covariance(m, n_series, type, asymmetric, expected_signs);
+    Eigen::MatrixXd Sig = unconditional_covariance(m, n_series, type, asymmetric, expected_signs);
     const int n2 = n_series * n_series;
 
     SimResult out;
     out.returns = Eigen::MatrixXd::Zero(n_obs, n_series);
-    out.H_flat = Eigen::MatrixXd::Zero(n_obs, n2);
+    out.Sig_flat = Eigen::MatrixXd::Zero(n_obs, n2);
 
     std::mt19937_64 rng(seed);
     std::normal_distribution<double> normal(0.0, 1.0);
 
-    Eigen::VectorXd eps(n_series);
+    Eigen::VectorXd z_t(n_series);
     Eigen::VectorXd rt(n_series);
     Eigen::VectorXd z(n_series);
     Eigen::VectorXd zb(n_series);
@@ -922,34 +922,34 @@ SimResult simulate(
             const int ind = asymmetric ? indicator_row(rt.transpose(), signs) : 0;
             if (type == ModelType::Scalar) {
                 const double arch_w = m.a_scalar + (ind ? m.b_scalar : 0.0);
-                H = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * H;
+                Sig = CC + arch_w * (rt * rt.transpose()) + m.g_scalar * Sig;
             } else if (type == ModelType::Diagonal) {
                 z = a_diag.cwiseProduct(rt);
-                H = CC + z * z.transpose() + gg_outer.cwiseProduct(H);
+                Sig = CC + z * z.transpose() + gg_outer.cwiseProduct(Sig);
                 if (ind) {
                     zb = b_diag.cwiseProduct(rt);
-                    H.noalias() += zb * zb.transpose();
+                    Sig.noalias() += zb * zb.transpose();
                 }
             } else {
                 z.noalias() = At * rt;
-                tmp.noalias() = Gt * H;
-                H.noalias() = CC + z * z.transpose() + tmp * m.G;
+                tmp.noalias() = Gt * Sig;
+                Sig.noalias() = CC + z * z.transpose() + tmp * m.G;
                 if (ind) {
                     zb.noalias() = Bt * rt;
-                    H.noalias() += zb * zb.transpose();
+                    Sig.noalias() += zb * zb.transpose();
                 }
             }
         }
 
-        out.H_flat.row(t) = Eigen::Map<const Eigen::RowVectorXd>(H.data(), n2);
-        llt.compute(H);
+        out.Sig_flat.row(t) = Eigen::Map<const Eigen::RowVectorXd>(Sig.data(), n2);
+        llt.compute(Sig);
         if (llt.info() != Eigen::Success) {
-            throw std::runtime_error("Simulated covariance matrix H_t is not positive definite.");
+            throw std::runtime_error("Simulated covariance matrix Sig_t is not positive definite.");
         }
         for (int j = 0; j < n_series; ++j) {
-            eps(j) = normal(rng);
+            z_t(j) = normal(rng);
         }
-        rt = llt.matrixL() * eps;
+        rt = llt.matrixL() * z_t;
         out.returns.row(t) = rt.transpose();
     }
 
@@ -957,21 +957,21 @@ SimResult simulate(
 }
 
 Eigen::MatrixXd virf_symmetric(
-    const Eigen::Ref<const Eigen::MatrixXd>& H_t,
+    const Eigen::Ref<const Eigen::MatrixXd>& Sig_t,
     const Eigen::Ref<const Eigen::VectorXd>& theta,
     const Eigen::Ref<const Eigen::VectorXd>& shock,
     int periods,
     ModelType type
 ) {
-    const int n = static_cast<int>(H_t.rows());
-    if (H_t.cols() != n || shock.size() != n || periods < 1) {
+    const int n = static_cast<int>(Sig_t.rows());
+    if (Sig_t.cols() != n || shock.size() != n || periods < 1) {
         throw std::invalid_argument("Invalid dimensions for virf_symmetric.");
     }
 
     const BekkMatrices m = unpack_theta(theta, n, type, false);
-    const Eigen::MatrixXd B_t = sym_sqrt_mat(H_t);
+    const Eigen::MatrixXd Sig_sqrt = sym_sqrt_mat(Sig_t);
     const Eigen::MatrixXd shock_diff = shock * shock.transpose() - Eigen::MatrixXd::Identity(n, n);
-    const Eigen::MatrixXd delta0 = B_t * shock_diff * B_t;
+    const Eigen::MatrixXd delta0 = Sig_sqrt * shock_diff * Sig_sqrt;
 
     const int nc = n * (n + 1) / 2;
     Eigen::MatrixXd out = Eigen::MatrixXd::Zero(periods, nc);

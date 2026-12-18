@@ -35,12 +35,14 @@ NB_MODULE(_core, m) {
         .def_ro("likelihood_history", &BhhResult::likelihood_history);
 
     nb::class_<FilterResult>(m, "FilterResult")
-        .def_ro("H_flat", &FilterResult::H_flat)
+        .def_ro("Sig_flat", &FilterResult::Sig_flat)
+        .def_ro("H_flat", &FilterResult::Sig_flat)
         .def_ro("residuals", &FilterResult::residuals);
 
     nb::class_<SimResult>(m, "SimResult")
         .def_ro("returns", &SimResult::returns)
-        .def_ro("H_flat", &SimResult::H_flat);
+        .def_ro("Sig_flat", &SimResult::Sig_flat)
+        .def_ro("H_flat", &SimResult::Sig_flat);
 
     // Unified 6-model API
     m.def("num_params", &num_params,
@@ -93,7 +95,7 @@ NB_MODULE(_core, m) {
           nb::arg("r"), nb::arg("theta"), nb::arg("model_type"),
           nb::arg("asymmetric"), nb::arg("signs") = Eigen::VectorXd(),
           nb::call_guard<nb::gil_scoped_release>(),
-          "Filter conditional covariances H_t and standardized residuals e_t.");
+          "Filter conditional covariances Sig_t and standardized residuals z_t.");
 
     m.def("simulate", &simulate,
           nb::arg("theta"), nb::arg("n_obs"), nb::arg("n_series"),
@@ -105,7 +107,7 @@ NB_MODULE(_core, m) {
           "Simulate returns and conditional covariances from any BEKK(1,1) model.");
 
     m.def("virf_symmetric", &virf_symmetric,
-          nb::arg("H_t"), nb::arg("theta"), nb::arg("shock"),
+          nb::arg("Sig_t"), nb::arg("theta"), nb::arg("shock"),
           nb::arg("periods"), nb::arg("model_type"),
           nb::call_guard<nb::gil_scoped_release>(),
           "Compute Volatility Impulse Response Functions (Hafner & Herwartz, 2006).");
