@@ -29,10 +29,16 @@
 pip install pybekks
 ```
 
+or with [`uv`](https://docs.astral.sh/uv/):
+
+```bash
+uv add pybekks
+```
+
 ### Development install with `uv`
 
 ```bash
-git clone https://github.com/<your-username>/pybekks.git
+git clone https://github.com/BlankerHans/pybekks.git
 cd pybekks
 uv sync
 uv run pytest
