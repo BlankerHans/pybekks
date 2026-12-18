@@ -1,17 +1,54 @@
 [project]
 name = "pybekks"
 version = "0.1.0"
-description = "Native Python implementation of BEKK models with a C++20/Eigen core"
+description = "Native Python implementation of multivariate BEKK-GARCH models with a C++20/Eigen core"
 readme = "README.md"
 license = { text = "MIT" }
 authors = [
-    { name = "Bayesed", email = "henning.dinkela@lepto-ai.de" }
+    { name = "BlankerHans", email = "h.dinkela@stud.uni-goettingen.de" }
 ]
 requires-python = ">=3.11"
+keywords = [
+    "bekk",
+    "garch",
+    "mgarch",
+    "multivariate-garch",
+    "econometrics",
+    "volatility",
+    "covariance",
+    "finance",
+    "time-series",
+    "value-at-risk",
+    "risk-management",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Financial and Insurance Industry",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: Scientific/Engineering :: Mathematics",
+    "Typing :: Typed",
+]
 dependencies = [
     "numpy>=1.26",
     "scipy>=1.12",
 ]
+
+[project.urls]
+Homepage = "https://github.com/BlankerHans/pybekks"
+Repository = "https://github.com/BlankerHans/pybekks"
+Issues = "https://github.com/BlankerHans/pybekks/issues"
+Changelog = "https://github.com/BlankerHans/pybekks/releases"
 
 [dependency-groups]
 dev = [
@@ -39,6 +76,9 @@ test-command = "pytest {project}/tests"
 
 [tool.cibuildwheel.macos]
 archs = ["arm64", "x86_64"]
+environment = { MACOSX_DEPLOYMENT_TARGET = "10.14" }
 
 [tool.cibuildwheel.linux]
 archs = ["x86_64", "aarch64"]
+manylinux-x86_64-image = "manylinux_2_28"
+manylinux-aarch64-image = "manylinux_2_28"

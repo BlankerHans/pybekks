@@ -1,6 +1,23 @@
-# pybekks
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/BlankerHans/pybekks/main/assets/pybekks-matrix-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/BlankerHans/pybekks/main/assets/pybekks-matrix.png">
+    <img alt="pybekks" src="https://raw.githubusercontent.com/BlankerHans/pybekks/main/assets/pybekks-matrix.png" width="420">
+  </picture>
+</p>
 
-**Native Python multivariate BEKK-GARCH modeling powered by a C++20 / Eigen / nanobind core.**
+<p align="center">
+  <strong>Native Python multivariate BEKK-GARCH modeling powered by a C++20 / Eigen / nanobind core.</strong>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/pybekks/"><img src="https://img.shields.io/pypi/v/pybekks.svg" alt="PyPI version"></a>
+  <a href="https://pypi.org/project/pybekks/"><img src="https://img.shields.io/pypi/pyversions/pybekks.svg" alt="Python versions"></a>
+  <a href="https://github.com/BlankerHans/pybekks/actions/workflows/ci.yml"><img src="https://github.com/BlankerHans/pybekks/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/BlankerHans/pybekks/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
+</p>
+
+---
 
 `pybekks` brings the full modeling and inference toolkit of the R package [`BEKKs`](https://github.com/alexanderlange53/BEKKs) (Fülle, Lange, Hafner, and Herwartz, 2024, *Journal of Statistical Software*) natively to Python — with **no R runtime, no `rpy2`, and no external BLAS/LAPACK linking required**.
 
@@ -90,20 +107,20 @@ print(f"Portmanteau Q={pm.statistic:.2f}, df={pm.df}, p-value={pm.pvalue:.4f}")
 
 ## Performance & Numerical Verification
 
-All 6 models are verified against the reference datasets (`StocksBonds` $6073 \times 2$ and `GoldStocksBonds` $7346 \times 3$) from `BEKKs` as well as against central finite differences for both scores and Hessians:
+All 6 models are verified against the reference datasets (`StocksBonds` 6,073 × 2 and `GoldStocksBonds` 7,346 × 3) from `BEKKs` as well as against central finite differences for both scores and Hessians:
 
-| Dataset | Shape ($T \times N$) | Model | Params ($p$) | Fit time (Apple Silicon) | Log-Likelihood |
+| Dataset | Shape (T × N) | Model | Params (p) | Fit time (Apple Silicon) | Log-Likelihood |
 |---|---|---|---|---|---|
-| `StocksBonds` | $6073 \times 2$ | Full BEKK (sym.) | 11 | ~115 ms (15 iters) | `-7382.26` |
-| `GoldStocksBonds` | $7346 \times 3$ | Full BEKK (sym.) | 24 | ~838 ms (50 iters) | `75249.35` |
+| `StocksBonds` | 6,073 × 2 | Full BEKK (sym.) | 11 | ~115 ms (15 iters) | `-7382.26` |
+| `GoldStocksBonds` | 7,346 × 3 | Full BEKK (sym.) | 24 | ~838 ms (50 iters) | `75249.35` |
 
 ### Key Algorithmic Improvements over R's `BEKKs`
 
 - **Cholesky-based likelihood & triangular residual solves:** Avoids redundant matrix inversions, determinant overflow/underflow, and accidental SVD fallbacks on lower-triangular Cholesky factors.
-- **$O(N^3)$ score updates & matrix-vector trace evaluation:** Hoists constant derivatives out of the time loop and avoids $O(N^6)$ dense Kronecker multiplications.
-- **Exact analytical Hessian:** Derived directly in $N \times N$ matrix form for all 6 models (fixing copy-paste, shift, and Kronecker-transpose bugs in `BEKKs`'s `hesse_*` routines).
-- **Delta-method forecast confidence bands:** Uses the full parameter covariance matrix (`vcov`) instead of naive corner perturbations $\hat{\theta} \pm z\,\text{se}$ that can violate covariance stationarity on high-persistence series.
-- **Corrected diagnostics:** Implements proper Hosking (1980) finite-sample scaling and single $\chi^2$ p-value evaluation, plus unit-variance standardized portfolio residuals for portfolio VaR.
+- **O(N³) score updates & matrix-vector trace evaluation:** Hoists constant derivatives out of the time loop and avoids O(N⁶) dense Kronecker multiplications.
+- **Exact analytical Hessian:** Derived directly in N × N matrix form for all 6 models (fixing copy-paste, shift, and Kronecker-transpose bugs in `BEKKs`'s `hesse_*` routines).
+- **Delta-method forecast confidence bands:** Uses the full parameter covariance matrix (`vcov`) instead of naive corner perturbations θ ± z · se that can violate covariance stationarity on high-persistence series.
+- **Corrected diagnostics:** Implements proper Hosking (1980) finite-sample scaling and single χ² p-value evaluation, plus unit-variance standardized portfolio residuals for portfolio VaR.
 
 ## References
 
@@ -118,4 +135,4 @@ All 6 models are verified against the reference datasets (`StocksBonds` $6073 \t
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](https://github.com/BlankerHans/pybekks/blob/main/LICENSE).
