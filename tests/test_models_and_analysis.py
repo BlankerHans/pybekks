@@ -10,8 +10,10 @@ import pytest
 
 from pybekks import (
     BEKKModel,
+    BEKKResult,
     BEKKSpec,
     _core,
+    backtest_bekk,
     bekk_fit,
     simulate_bekk,
 )
@@ -356,10 +358,29 @@ def test_virf_matches_bekks(stocks_bonds: np.ndarray) -> None:
     assert res_s.virf(horizon=10).virf.shape == (10, 3)
 
 
+def test_backtest_fits_only_rolling_windows(stocks_bonds: np.ndarray, monkeypatch: pytest.MonkeyPatch) -> None:
+    data = stocks_bonds[:1003]
+    windows = []
+    original_fit = BEKKModel.fit
+
+    def record_fit(self: BEKKModel, **kwargs) -> BEKKResult:
+        windows.append(self.data)
+        return original_fit(self, **kwargs)
+
+    monkeypatch.setattr(BEKKModel, "fit", record_fit)
+    model = BEKKModel(data, BEKKSpec("sbekk"))
+    bt = model.backtest(window_length=1000, distribution="fhs")
+
+    assert len(windows) == bt.n_windows == 3
+    for i, window in enumerate(windows):
+        np.testing.assert_array_equal(window, data[i:i + 1000])
+    np.testing.assert_array_equal(bt.out_of_sample_returns, data[1000:])
+
+
 def test_backtest_multithreaded_and_portmanteau(stocks_bonds: np.ndarray) -> None:
     # Fast rolling backtest on the tail of StocksBonds using scalar BEKK with 2 threads
-    res = bekk_fit(stocks_bonds, BEKKSpec("sbekk", asymmetric=False))
-    bt_port = res.backtest(
+    model = BEKKModel(stocks_bonds, BEKKSpec("sbekk", asymmetric=False))
+    bt_port = model.backtest(
         window_length=6000,
         p=0.99,
         portfolio_weights=[0.5, 0.5],
@@ -375,12 +396,17 @@ def test_backtest_multithreaded_and_portmanteau(stocks_bonds: np.ndarray) -> Non
     assert "VaR Backtest Summary" in bt_port.summary()
 
     # Univariate backtest
-    bt_uni = res.backtest(window_length=6050, p=0.95, horizon=5, distribution="t", max_workers=2)
+    bt_uni = backtest_bekk(model=model, window_length=6050, p=0.95, horizon=5, distribution="t", max_workers=2)
     assert bt_uni.var.shape == (23, 2)
     assert bt_uni.hit_rate.shape == (2,)
 
+    fit = model.fit()
+    assert not hasattr(fit, "backtest")
+    with pytest.raises(TypeError, match="BEKKModel"):
+        backtest_bekk(fit)
+
     # Hosking (1980) Portmanteau test
-    pm = res.portmanteau_test(lags=5)
+    pm = fit.portmanteau_test(lags=5)
     assert pm.statistic > 0.0
     assert pm.df == 5 * 3 * 3
     assert 0.0 <= pm.pvalue <= 1.0
@@ -488,18 +514,18 @@ def test_singular_initial_moment_rejected(data: np.ndarray) -> None:
 
 @pytest.mark.parametrize("workers", [1, 2])
 def test_no_backtest_statistics_when_all_fits_fail(stocks_bonds: np.ndarray, workers: int) -> None:
-    fit = bekk_fit(stocks_bonds, BEKKSpec("sbekk"))
+    model = BEKKModel(stocks_bonds, BEKKSpec("sbekk"))
     filters = warnings.filters.copy()
     with pytest.raises(RuntimeError, match="No.*converged"):
-        fit.backtest(window_length=6000, horizon=10, max_iter=1, max_workers=workers)
+        model.backtest(window_length=6000, horizon=10, max_iter=1, max_workers=workers)
     assert warnings.filters == filters
 
 
 def test_singular_window_preserves_short_final_forecast(stocks_bonds: np.ndarray) -> None:
     data = np.vstack([np.zeros((6000, 2)), stocks_bonds[:6003]])
-    fit = BEKKModel(data, BEKKSpec("sbekk")).fit(max_iter=1, warn_on_failure=False)
+    model = BEKKModel(data, BEKKSpec("sbekk"))
     with pytest.warns(UserWarning, match="1 of 2"):
-        bt = fit.backtest(window_length=6000, horizon=6000, max_workers=2)
+        bt = model.backtest(window_length=6000, horizon=6000, max_workers=2)
     assert np.isnan(bt.var[:6000]).all()
     assert np.isfinite(bt.var[6000:]).all()
     assert "Scored observations: 3/6003" in bt.summary()
@@ -510,11 +536,12 @@ def test_singular_window_preserves_short_final_forecast(stocks_bonds: np.ndarray
 def test_backtest_excludes_failed_windows_without_joining_gaps(
     stocks_bonds: np.ndarray, monkeypatch: pytest.MonkeyPatch, weights: list[float] | None
 ) -> None:
-    fit = bekk_fit(stocks_bonds, BEKKSpec("sbekk"))
+    model = BEKKModel(stocks_bonds, BEKKSpec("sbekk"))
+    fit = model.fit()
     outcomes = iter([fit, replace(fit, converged=False), replace(fit, valid=False), fit])
     monkeypatch.setattr(BEKKModel, "fit", lambda self, **kwargs: next(outcomes))
     with pytest.warns(UserWarning, match="2 of 4"):
-        bt = fit.backtest(window_length=fit.n_obs - 4, portfolio_weights=weights, p=0.5, distribution="normal")
+        bt = model.backtest(window_length=fit.n_obs - 4, portfolio_weights=weights, p=0.5, distribution="normal")
     assert (bt.n_windows, bt.n_converged, bt.n_failed, bt.convergence_rate) == (4, 2, 2, 0.5)
     assert np.isnan(bt.var[1:3]).all()
     assert np.ma.getmaskarray(bt.exceedances)[1:3].all()

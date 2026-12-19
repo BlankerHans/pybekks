@@ -39,14 +39,29 @@ class BEKKSpec:
     signs : 1D array-like or None, default=None
         Sign vector of length ``N`` for asymmetric models. Defaults to ``[-1, ..., -1]``
         (joint negative return shocks) when ``asymmetric=True`` and ``signs=None``.
+    mean : {"zero", "constant", "vector_autoregression"}, default="zero"
+        Conditional return mean estimated before the BEKK fit.
+    lags : int or None, default=None
+        Order of the vector autoregression (defaults to one lag).
     """
 
     model_type: ModelTypeStr = "bekk"
     asymmetric: bool = False
     init_values: InitValues = None
     signs: ArrayLike | None = None
+    mean: Literal["zero", "constant", "vector_autoregression"] = "zero"
+    lags: int | None = None
 
     def __post_init__(self) -> None:
+        if self.mean not in ("zero", "constant", "vector_autoregression"):
+            raise ValueError(f"Unsupported mean: {self.mean!r}. Choose 'zero', 'constant', or 'vector_autoregression'.")
+        if self.mean == "vector_autoregression":
+            if self.lags is None:
+                object.__setattr__(self, "lags", 1)
+            elif isinstance(self.lags, bool) or not isinstance(self.lags, (int, np.integer)) or self.lags < 1:
+                raise ValueError("lags must be a positive integer.")
+        elif self.lags is not None:
+            raise ValueError("lags requires mean='vector_autoregression'.")
         if self.model_type not in _MODEL_MAP:
             raise ValueError(
                 f"Unsupported model_type: {self.model_type!r}. Choose 'bekk', 'dbekk', or 'sbekk'."

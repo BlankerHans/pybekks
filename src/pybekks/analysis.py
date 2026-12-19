@@ -13,7 +13,7 @@ from pybekks import _core
 from pybekks.spec import BEKKSpec
 
 if TYPE_CHECKING:
-    from pybekks.model import BEKKResult
+    from pybekks.model import BEKKModel, BEKKResult
 
 VaRDistribution = Literal["empirical", "normal", "t", "fhs", "historical"]
 
@@ -79,6 +79,46 @@ def _forecast_path(
     return Sig_out
 
 
+def _return_path(
+    intercept: NDArray[np.float64],
+    coefficients: NDArray[np.float64],
+    history: NDArray[np.float64],
+    innovations: NDArray[np.float64],
+) -> NDArray[np.float64]:
+    """Recurse on past returns, using zero future innovations for forecasts."""
+    p = len(coefficients)
+    if not p:
+        return intercept + innovations
+    path = np.vstack((history[-p:], innovations + intercept))
+    for t in range(p, len(path)):
+        path[t] += np.einsum("lij,lj->i", coefficients, path[t-p:t][::-1])
+    return path[p:]
+
+
+def _companion_matrix(coefficients: NDArray[np.float64]) -> NDArray[np.float64]:
+    p, n, _ = coefficients.shape
+    transition = np.eye(p * n, k=-n)
+    transition[:n] = np.hstack(coefficients)
+    return transition
+
+
+def _return_covariances(
+    innovations: NDArray[np.float64], coefficients: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Propagate innovation covariances through the autoregression in companion form."""
+    p, n, _ = coefficients.shape
+    if not p or len(innovations) == 1:
+        return innovations
+    transition = _companion_matrix(coefficients)
+    state = np.zeros_like(transition)
+    cov = np.empty_like(innovations)
+    for h, sigma in enumerate(innovations):
+        state = transition @ state @ transition.T
+        state[:n, :n] += sigma
+        cov[h] = state[:n, :n]
+    return cov
+
+
 @dataclass
 class ForecastResult:
     """Multi-step-ahead conditional covariance & volatility forecast."""
@@ -94,6 +134,7 @@ class ForecastResult:
     ci: float
     series_names: tuple[str, ...]
     _fit_result: BEKKResult
+    mu_t: NDArray[np.float64]
 
     @property
     def H_t(self) -> NDArray[np.float64]:
@@ -119,13 +160,17 @@ class ForecastResult:
         """Compute VaR and ES per forecast step using the fitted history.
 
         FHS and historical simulation use the last window (default 1000)
-        at the forecast origin. Student-t accepts fixed df > 2.
+        at the forecast origin, capped by the available fitted observations
+        when lags are used. Student-t accepts fixed df > 2.
 
         The result stores signed returns in var and es, losses in var_loss and es_loss.
         """
+        if window is None and self._fit_result.spec.lags and distribution in ("fhs", "historical"):
+            window = min(1000, self._fit_result.n_obs)
         return compute_var(
             Sig_t=self.Sig_t,
-            data=self._fit_result.eps_t,
+            data=self._fit_result.data if distribution == "historical" else self._fit_result.eps_t,
+            mu_t=self.mu_t,
             Sig_t_in_sample=self._fit_result.Sig_t,
             series_names=self.series_names,
             p=p,
@@ -148,32 +193,32 @@ def forecast_bekk(
 ) -> ForecastResult:
     """Forecast conditional covariances, volatilities, and correlations ``horizon`` steps ahead.
 
-    Uses exact recursive conditional expectations ``E_T[Sig_{T+h}]`` and computes
-    two-sided confidence bands via the delta method using the full parameter
-    covariance matrix ``result.vcov``, re-filtering ``Sig_T(theta)`` for each
-    finite-difference perturbation so total parameter estimation uncertainty
-    (including filtering sensitivity) is captured.
+    Forecast covariances include propagation through the conditional mean.
+    Delta-method bands account for BEKK filtering and estimation uncertainty
+    conditional on the fitted mean coefficients.
     """
     if horizon < 1:
         raise ValueError("horizon must be >= 1.")
     if not (0.0 < ci < 1.0):
         raise ValueError("ci must lie in (0, 1).")
 
-    Sig_last = result.Sig_t[-1]
     eps_last = result.eps_t[-1]
-    Sig_fc = _forecast_path(
-        Sig_last=Sig_last,
-        eps_last=eps_last,
-        theta=result.theta,
-        spec=result.spec,
-        signs=result.signs,
-        expected_ind=result.expected_indicator,
-        horizon=horizon,
+    mu_fc = _return_path(
+        result.mean_intercept, result.mean_coefficients, result.data, np.zeros((horizon, result.n_series))
     )
+
+    def path(last: NDArray[np.float64], theta: NDArray[np.float64]) -> NDArray[np.float64]:
+        innovation_cov = _forecast_path(
+            last, eps_last, theta, result.spec, result.signs, result.expected_indicator, horizon
+        )
+        return _return_covariances(innovation_cov, result.mean_coefficients)
+
+    Sig_fc = path(result.Sig_t[-1], result.theta)
     vol, corr = _cov_to_vol_and_corr(Sig_fc)
 
     if not compute_ci:
         return ForecastResult(
+            mu_t=mu_fc,
             Sig_t=Sig_fc,
             volatility=vol,
             correlations=corr,
@@ -203,13 +248,13 @@ def forecast_bekk(
         th_p = result.theta + step
         th_m = result.theta - step
 
-        filt_p = _core.filter(result.data, th_p, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
-        filt_m = _core.filter(result.data, th_m, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
+        filt_p = _core.filter(result.eps_t, th_p, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
+        filt_m = _core.filter(result.eps_t, th_m, result.spec.cpp_model_type, result.spec.asymmetric, result.signs)
         Sig_last_p = np.asarray(filt_p.Sig_flat[-1], dtype=np.float64).reshape(n, n)
         Sig_last_m = np.asarray(filt_m.Sig_flat[-1], dtype=np.float64).reshape(n, n)
 
-        Sig_p = _forecast_path(Sig_last_p, eps_last, th_p, result.spec, result.signs, result.expected_indicator, horizon)
-        Sig_m = _forecast_path(Sig_last_m, eps_last, th_m, result.spec, result.signs, result.expected_indicator, horizon)
+        Sig_p = path(Sig_last_p, th_p)
+        Sig_m = path(Sig_last_m, th_m)
         vol_p, _ = _cov_to_vol_and_corr(Sig_p)
         vol_m, _ = _cov_to_vol_and_corr(Sig_m)
 
@@ -227,6 +272,7 @@ def forecast_bekk(
     vol_hi = vol + z * se_vol
 
     return ForecastResult(
+        mu_t=mu_fc,
         Sig_t=Sig_fc,
         volatility=vol,
         correlations=corr,
@@ -247,11 +293,12 @@ class SimulationResult:
 
     returns: NDArray[np.float64]
     Sig_t: NDArray[np.float64]
+    _innovations: NDArray[np.float64] | None = None
 
     @property
     def eps_t(self) -> NDArray[np.float64]:
-        """Simulated innovations εₜ under the zero-mean model."""
-        return self.returns
+        """Simulated innovations εₜ before applying the mean equation."""
+        return self.returns if self._innovations is None else self._innovations
 
     @property
     def H_t(self) -> NDArray[np.float64]:
@@ -276,8 +323,10 @@ def simulate_bekk(
     *,
     expected_signs: float | None = None,
     seed: int = 42,
+    mean_intercept: ArrayLike | None = None,
+    mean_coefficients: ArrayLike | None = None,
 ) -> SimulationResult:
-    """Simulate a multivariate BEKK(1,1) process from a specification and parameter vector."""
+    """Simulate BEKK with zero initial return lags and optional mean parameters."""
     theta_arr = np.ascontiguousarray(np.asarray(theta, dtype=np.float64).ravel())
     signs = spec.resolve_signs(n_series)
     exp_s = float(expected_signs) if expected_signs is not None else (0.5**n_series if spec.asymmetric else 0.0)
@@ -294,7 +343,17 @@ def simulate_bekk(
     )
     returns = np.asarray(sim.returns, dtype=np.float64)
     Sig_t = np.asarray(sim.Sig_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
-    return SimulationResult(returns=returns, Sig_t=Sig_t)
+    if spec.mean == "zero":
+        return SimulationResult(returns=returns, Sig_t=Sig_t)
+    intercept = np.asarray(mean_intercept, dtype=np.float64)
+    if intercept.shape != (n_series,):
+        raise ValueError("mean_intercept must have one entry per series.")
+    p = spec.lags or 0
+    coefficients = np.asarray(mean_coefficients, dtype=np.float64) if p else np.empty((0, n_series, n_series))
+    if coefficients.shape != (p, n_series, n_series):
+        raise ValueError("mean_coefficients must have shape (lags, n_series, n_series).")
+    path = _return_path(intercept, coefficients, np.zeros((p, n_series)), returns)
+    return SimulationResult(returns=path, Sig_t=Sig_t, _innovations=returns)
 
 
 @dataclass
@@ -487,6 +546,7 @@ def compute_var(
     window: int | None = None,
     df: float | None = None,
     forecast: bool = False,
+    mu_t: NDArray[np.float64] | None = None,
 ) -> VaRResult:
     """Estimate signed return thresholds and tail means at confidence level p."""
     if not (0.0 < p < 1.0):
@@ -541,6 +601,10 @@ def compute_var(
         q, e = np.full(data.shape[1], q0), np.full(data.shape[1], e0)
 
     var, es = vol * q, vol * e
+    if mu_t is not None and distribution != "historical":
+        location = mu_t if w is None else (mu_t @ w)[:, None]
+        var += location
+        es += location
     if w is not None:
         var, es = var[:, 0], es[:, 0]
     return VaRResult(var, es, p, distribution, w, q, series_names)
@@ -663,7 +727,7 @@ class BacktestResult:
 
 
 def backtest_bekk(
-    result: BEKKResult,
+    model: BEKKModel,
     window_length: int = 1000,
     p: float = 0.99,
     portfolio_weights: ArrayLike | None = None,
@@ -673,10 +737,15 @@ def backtest_bekk(
     max_iter: int = 50,
     crit: float = 1e-9,
 ) -> BacktestResult:
-    """Exclude failed fits from coverage tests and raise RuntimeError if all windows fail."""
+    """Backtest a BEKK model by fitting each rolling window independently.
+
+    Exclude failed fits from coverage tests and raise RuntimeError if all windows fail.
+    """
     from pybekks.model import BEKKModel, _SingularDataError
 
-    data = result.data
+    if not isinstance(model, BEKKModel):
+        raise TypeError("backtest_bekk requires a BEKKModel.")
+    data = model.data
     n_obs, n_series = data.shape
     if window_length < 50:
         raise ValueError("window_length must be at least 50.")
@@ -698,7 +767,7 @@ def backtest_bekk(
         step_h = min(horizon, n_out - offset)
         window_data = data[offset : offset + window_length]
         try:
-            fit_w = BEKKModel(window_data, spec=result.spec).fit(
+            fit_w = BEKKModel(window_data, spec=model.spec).fit(
                 max_iter=max_iter, crit=crit, warn_on_failure=False
             )
         except _SingularDataError:
@@ -734,7 +803,7 @@ def backtest_bekk(
             var_oos[offset : offset + horizon] = chunk
     if w_arr is None:
         ret_oos = data[window_length:]
-        names = result.series_names
+        names = model.series_names
         var_2d = var_oos
         ret_2d = ret_oos
     else:

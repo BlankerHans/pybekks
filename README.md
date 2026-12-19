@@ -12,6 +12,7 @@
 
 <p align="center">
   <a href="https://pypi.org/project/pybekks/"><img src="https://img.shields.io/pypi/v/pybekks.svg" alt="PyPI version"></a>
+  <a href="https://pepy.tech/projects/pybekks"><img src="https://img.shields.io/pepy/dt/pybekks" alt="Total PyPI downloads"></a>
   <a href="https://pypi.org/project/pybekks/"><img src="https://img.shields.io/pypi/pyversions/pybekks.svg" alt="Python versions"></a>
   <a href="https://github.com/BlankerHans/pybekks/actions/workflows/ci.yml"><img src="https://github.com/BlankerHans/pybekks/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/BlankerHans/pybekks/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT"></a>
@@ -55,6 +56,23 @@ Under the zero-mean model, `fit.eps_t` contains the input returns εₜ and `fit
 
 Estimation uses Gaussian quasi-maximum likelihood with analytical scores and BHHH optimization. Set `qml_se=True` for robust standard errors based on the analytical Hessian.
 
+## Conditional mean
+
+`BEKKSpec` defaults to `mean="zero"`. Choose `mean="constant"` for a separate sample mean per series or `mean="vector_autoregression"` for an intercept and lagged returns from every series. The latter defaults to one lag.
+
+```python
+spec = BEKKSpec("dbekk", mean="vector_autoregression", lags=1)
+fit = bekk_fit(returns, spec)
+forecast = fit.forecast(horizon=3)
+print(forecast.mu_t, forecast.Sig_t)
+```
+
+NumPy estimates the mean equation by ordinary least squares. BEKK then fits the innovations `fit.eps_t = fit.data - fit.mu_t`. With p lags, all fitted arrays and `n_obs` exclude the first p observations. For column vectors, the conditional mean is the intercept `fit.mean_intercept` plus the sum of `fit.mean_coefficients[i - 1] @ returns[t - i]` over lags i.
+
+`theta`, standard errors and confidence bands cover BEKK parameters conditional on the fitted mean. The parameter count, AIC and BIC include the estimated mean parameters. Compare information criteria on identical estimation dates. An unstable autoregression sets `fit.valid` to `False`.
+
+`forecast.Sig_t` includes the propagation of innovations through the mean equation. Each step describes that period's return. Multi-step VaR and ES use a location-scale approximation with the forecast mean and covariance.
+
 ## Value-at-Risk and Expected Shortfall
 
 ```python
@@ -66,9 +84,21 @@ print(tomorrow.var_loss[0], tomorrow.es_loss[0])
 
 Both `var()` and `es()` return both measures. Use `.var` and `.es` for signed returns and `.var_loss` and `.es_loss` for losses. Omit weights for per-asset results.
 
-`"fhs"` filters returns by conditional volatility. `"historical"` uses raw returns. Both use the previous 1,000 observations by default and leave the initial window as NaN. In-sample parameters still use the full fit. Other choices are `"normal"`, unit-variance Student-t (`"t"`, optional `df > 2`) and `"empirical"` (default, all fitted standardized returns).
+`"fhs"` filters innovations by conditional volatility. `"historical"` uses raw returns directly. Both use the previous 1,000 observations by default and leave the initial window as NaN. For forecasts with autoregressive lags, the default window is capped at the available fitted history. In-sample parameters still use the full fit. Other choices are `"normal"`, unit-variance Student-t (`"t"`, optional `df > 2`) and `"empirical"` (default, all fitted standardized innovations). All methods except `"historical"` add the conditional mean to both signed risk measures.
 
-Fitted models also support simulation, volatility impulse responses, rolling VaR backtests and residual diagnostics.
+Fitted models also support simulation, volatility impulse responses and residual diagnostics.
+
+## Rolling VaR backtest
+
+Call `backtest()` directly on a `BEKKModel` without fitting the full sample. Each window re-estimates the selected mean and BEKK parameters using only the returns in that window. Here, each one-step forecast uses a new fit on the preceding 1,000 observations.
+
+```python
+from pybekks import BEKKModel, BEKKSpec
+
+model = BEKKModel(returns, BEKKSpec("sbekk"))
+bt = model.backtest(window_length=1000, horizon=1, distribution="fhs")
+print(bt.summary())
+```
 
 ## Development
 

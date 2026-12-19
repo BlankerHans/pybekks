@@ -16,6 +16,7 @@ from pybekks.analysis import (
     VaRDistribution,
     VaRResult,
     VIRFResult,
+    _companion_matrix,
     backtest_bekk,
     compute_var,
     forecast_bekk,
@@ -58,6 +59,26 @@ def _extract_array_and_names(data: ArrayLike) -> tuple[NDArray[np.float64], tupl
     return np.ascontiguousarray(arr, dtype=np.float64), names
 
 
+def _fit_mean(
+    data: NDArray[np.float64], spec: BEKKSpec
+) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
+    """Return intercept, lag matrices (lag, response, predictor) and fitted means."""
+    t, n = data.shape
+    p = int(spec.lags or 0)
+    if not p:
+        intercept = data.mean(axis=0) if spec.mean == "constant" else np.zeros(n)
+        return intercept, np.empty((0, n, n)), np.broadcast_to(intercept, data.shape)
+
+    # Leave enough residual degrees of freedom for a full-rank innovation covariance.
+    if t - p < 1 + p * n + n:
+        raise ValueError(f"Too few observations for {p} lags and {n} series.")
+    design = np.column_stack([np.ones(t - p)] + [data[p - i:t - i] for i in range(1, p + 1)])
+    beta, _, rank, _ = np.linalg.lstsq(design, data[p:], rcond=None)
+    if rank < design.shape[1]:
+        raise _SingularDataError("The vector autoregression design must have full column rank.")
+    return beta[0], beta[1:].reshape(p, n, n).transpose(0, 2, 1), design @ beta
+
+
 def _format_matrix(title: str, mat: NDArray[np.float64], names: Sequence[str]) -> str:
     col_w = max(10, *(len(n) + 2 for n in names))
     header = f"{'':>{col_w}}" + "".join(f"{n:>{col_w}}" for n in names)
@@ -72,6 +93,9 @@ def _format_matrix(title: str, mat: NDArray[np.float64], names: Sequence[str]) -
 class BEKKResult:
     """Fitted BEKK(1,1) with conditional covariances ``Sig_t`` of shape (T, N, N).
 
+    Fitted returns ``data``, means ``mu_t`` and innovations ``eps_t`` exclude
+    initial lag rows. The lag matrices in ``mean_coefficients`` are indexed by
+    lag, response and predictor. BEKK standard errors condition on this fit.
     The suffix ``_tstat`` denotes coefficient t-statistics, not a time index.
     """
 
@@ -110,10 +134,10 @@ class BEKKResult:
     Sig_t: NDArray[np.float64]
     residuals: NDArray[np.float64]
 
-    @property
-    def eps_t(self) -> NDArray[np.float64]:
-        """Innovations εₜ, equal to the input returns under the zero-mean model."""
-        return self.data
+    mean_intercept: NDArray[np.float64]
+    mean_coefficients: NDArray[np.float64]
+    mu_t: NDArray[np.float64]
+    eps_t: NDArray[np.float64]
 
     @property
     def z_t(self) -> NDArray[np.float64]:
@@ -171,6 +195,8 @@ class BEKKResult:
             n_series=self.n_series,
             expected_signs=self.expected_indicator if self.spec.asymmetric else None,
             seed=seed,
+            mean_intercept=self.mean_intercept,
+            mean_coefficients=self.mean_coefficients,
         )
 
     def virf(
@@ -213,7 +239,8 @@ class BEKKResult:
         """
         return compute_var(
             Sig_t=self.Sig_t,
-            data=self.eps_t,
+            data=self.data if distribution == "historical" else self.eps_t,
+            mu_t=self.mu_t,
             Sig_t_in_sample=self.Sig_t,
             series_names=self.series_names,
             p=p,
@@ -224,30 +251,6 @@ class BEKKResult:
         )
 
     es = var
-
-    def backtest(
-        self,
-        window_length: int = 1000,
-        p: float = 0.99,
-        portfolio_weights: ArrayLike | None = None,
-        horizon: int = 1,
-        distribution: VaRDistribution = "empirical",
-        max_workers: int = 1,
-        max_iter: int = 50,
-        crit: float = 1e-9,
-    ) -> BacktestResult:
-        """Run a rolling-window VaR backtest with Kupiec and Christoffersen tests."""
-        return backtest_bekk(
-            self,
-            window_length=window_length,
-            p=p,
-            portfolio_weights=portfolio_weights,
-            horizon=horizon,
-            distribution=distribution,
-            max_workers=max_workers,
-            max_iter=max_iter,
-            crit=crit,
-        )
 
     def portmanteau_test(self, lags: int = 5) -> PortmanteauResult:
         """Hosking (1980) multivariate Portmanteau diagnostic test on residuals."""
@@ -264,6 +267,7 @@ class BEKKResult:
             sep,
             f"Observations (T):   {self.n_obs}",
             f"Series (N):         {self.n_series} ({', '.join(self.series_names)})",
+            f"Conditional mean:   {self.spec.mean}" + (f"({self.spec.lags})" if self.spec.lags else ""),
             f"Parameters (p):     {self.n_params}",
             f"Standard Errors:    {se_label}",
             f"Log-Likelihood:     {self.log_likelihood:.4f}",
@@ -316,12 +320,12 @@ class BEKKModel:
         self.data, self.series_names = _extract_array_and_names(data)
         self.spec = spec if spec is not None else BEKKSpec()
 
-    def _resolve_starting_values(self) -> NDArray[np.float64]:
+    def _resolve_starting_values(self, eps_t: NDArray[np.float64]) -> NDArray[np.float64]:
         init = self.spec.init_values
         if init is None or (isinstance(init, str) and init == "grid"):
-            return default_starting_values(self.data, self.spec)
+            return default_starting_values(eps_t, self.spec)
         if isinstance(init, str) and init == "simple":
-            return simple_starting_values(self.data, self.spec)
+            return simple_starting_values(eps_t, self.spec)
         theta = np.asarray(init, dtype=np.float64).ravel()
         expected = _core.num_params(self.spec.cpp_model_type, self.spec.asymmetric, self.data.shape[1])
         if theta.shape != (expected,):
@@ -356,13 +360,18 @@ class BEKKModel:
             Emit a warning for invalid or unconverged fits. Rolling backtests
             aggregate these failures across windows instead.
         """
-        n_obs, n_series = self.data.shape
+        intercept, coefficients, mu_t = _fit_mean(self.data, self.spec)
+        data = self.data[len(coefficients):]
+        n_obs, n_series = data.shape
+        eps_t = data if self.spec.mean == "zero" else data - mu_t
+        if self.spec.mean != "zero" and np.linalg.matrix_rank(eps_t) < n_series:
+            raise _SingularDataError("Mean-adjusted innovations must have full column rank.")
         signs = self.spec.resolve_signs(n_series)
-        exp_ind = float(_core.expected_indicator(self.data, signs)) if self.spec.asymmetric else 0.0
-        theta_init = self._resolve_starting_values()
+        exp_ind = float(_core.expected_indicator(eps_t, signs)) if self.spec.asymmetric else 0.0
+        theta_init = self._resolve_starting_values(eps_t)
 
         bhh = _core.bhh(
-            self.data,
+            eps_t,
             theta_init,
             self.spec.cpp_model_type,
             self.spec.asymmetric,
@@ -387,11 +396,11 @@ class BEKKModel:
         B = np.asarray(mats.B, dtype=np.float64) if self.spec.asymmetric else None
         G = np.asarray(mats.G, dtype=np.float64)
 
-        filt = _core.filter(self.data, theta, self.spec.cpp_model_type, self.spec.asymmetric, signs)
+        filt = _core.filter(eps_t, theta, self.spec.cpp_model_type, self.spec.asymmetric, signs)
         Sig_t = np.asarray(filt.Sig_flat, dtype=np.float64).reshape(n_obs, n_series, n_series)
         residuals = np.asarray(filt.residuals, dtype=np.float64)
 
-        n_params = int(theta.size)
+        n_params = int(theta.size + coefficients.size + (n_series if self.spec.mean != "zero" else 0))
         ll = float(bhh.log_likelihood)
         aic = 2.0 * n_params - 2.0 * ll
         bic = np.log(n_obs) * n_params - 2.0 * ll
@@ -400,7 +409,11 @@ class BEKKModel:
         )
         converged = bool(bhh.converged)
 
-        if warn_on_failure and not valid:
+        if len(coefficients) and np.max(np.abs(np.linalg.eigvals(_companion_matrix(coefficients)))) >= 1:
+            valid = False
+            if warn_on_failure:
+                warnings.warn("Estimated vector autoregression is unstable (valid=False).", UserWarning, stacklevel=2)
+        elif warn_on_failure and not valid:
             warnings.warn(
                 "Estimated BEKK parameters violate stationarity or sign constraints "
                 "(valid=False). Consider adjusting init_values or max_iter.",
@@ -418,7 +431,11 @@ class BEKKModel:
         return BEKKResult(
             spec=self.spec,
             series_names=self.series_names,
-            data=self.data,
+            data=data,
+            mean_intercept=intercept,
+            mean_coefficients=coefficients,
+            mu_t=mu_t,
+            eps_t=eps_t,
             signs=signs,
             expected_indicator=exp_ind,
             C=C,
@@ -450,6 +467,34 @@ class BEKKModel:
             likelihood_history=np.asarray(bhh.likelihood_history, dtype=np.float64),
             Sig_t=Sig_t,
             residuals=residuals,
+        )
+
+    def backtest(
+        self,
+        window_length: int = 1000,
+        p: float = 0.99,
+        portfolio_weights: ArrayLike | None = None,
+        horizon: int = 1,
+        distribution: VaRDistribution = "empirical",
+        max_workers: int = 1,
+        max_iter: int = 50,
+        crit: float = 1e-9,
+    ) -> BacktestResult:
+        """Run a rolling-window VaR backtest with Kupiec and Christoffersen tests.
+
+        Fit each window of ``window_length`` observations and forecast the next
+        ``horizon`` observations without fitting the full sample.
+        """
+        return backtest_bekk(
+            self,
+            window_length=window_length,
+            p=p,
+            portfolio_weights=portfolio_weights,
+            horizon=horizon,
+            distribution=distribution,
+            max_workers=max_workers,
+            max_iter=max_iter,
+            crit=crit,
         )
 
 
