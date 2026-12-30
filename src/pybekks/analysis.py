@@ -159,14 +159,11 @@ class ForecastResult:
     ) -> VaRResult:
         """Compute VaR and ES per forecast step using the fitted history.
 
-        FHS and historical simulation use the last window (default 1000)
-        at the forecast origin, capped by the available fitted observations
-        when lags are used. Student-t accepts fixed df > 2.
+        FHS and historical simulation default to the last 1000 fitted
+        observations or all available observations if fewer. Student-t accepts fixed df > 2.
 
         The result stores signed returns in var and es, losses in var_loss and es_loss.
         """
-        if window is None and self._fit_result.spec.lags and distribution in ("fhs", "historical"):
-            window = min(1000, self._fit_result.n_obs)
         return compute_var(
             Sig_t=self.Sig_t,
             data=self._fit_result.data if distribution == "historical" else self._fit_result.eps_t,
@@ -556,8 +553,9 @@ def compute_var(
     if df is not None and (distribution != "t" or not np.isfinite(df) or df <= 2):
         raise ValueError("df must be finite, greater than 2 and used with distribution='t'.")
     if distribution in ("fhs", "historical"):
-        window = 1000 if window is None else window
         available = len(data) if forecast else len(data) - 1
+        if window is None:
+            window = min(1000, available) if forecast else 1000
         if not isinstance(window, (int, np.integer)) or not 1 <= window <= available:
             raise ValueError(f"window must be an integer between 1 and {available}.")
     elif window is not None:

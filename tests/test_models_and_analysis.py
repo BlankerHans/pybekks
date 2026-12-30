@@ -377,6 +377,18 @@ def test_backtest_fits_only_rolling_windows(stocks_bonds: np.ndarray, monkeypatc
     np.testing.assert_array_equal(bt.out_of_sample_returns, data[1000:])
 
 
+@pytest.mark.parametrize("mean", ["zero", "constant"])
+@pytest.mark.parametrize("dist", ["fhs", "historical"])
+def test_short_backtest_window(stocks_bonds: np.ndarray, mean: str, dist: str) -> None:
+    spec = BEKKSpec("sbekk", mean=mean)
+    model = BEKKModel(stocks_bonds[:253], spec)
+    bt = model.backtest(window_length=250, distribution=dist)
+    for i in range(3):
+        fit = bekk_fit(stocks_bonds[i:i + 250], spec)
+        expected = fit.forecast(compute_ci=False).var(distribution=dist, window=250)
+        np.testing.assert_allclose(bt.var[i], expected.var[0])
+
+
 def test_backtest_multithreaded_and_portmanteau(stocks_bonds: np.ndarray) -> None:
     # Fast rolling backtest on the tail of StocksBonds using scalar BEKK with 2 threads
     model = BEKKModel(stocks_bonds, BEKKSpec("sbekk", asymmetric=False))

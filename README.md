@@ -84,7 +84,7 @@ print(tomorrow.var_loss[0], tomorrow.es_loss[0])
 
 Both `var()` and `es()` return both measures. Use `.var` and `.es` for signed returns and `.var_loss` and `.es_loss` for losses. Omit weights for per-asset results.
 
-`"fhs"` filters innovations by conditional volatility. `"historical"` uses raw returns directly. Both use the previous 1,000 observations by default and leave the initial window as NaN. For forecasts with autoregressive lags, the default window is capped at the available fitted history. In-sample parameters still use the full fit. Other choices are `"normal"`, unit-variance Student-t (`"t"`, optional `df > 2`) and `"empirical"` (default, all fitted standardized innovations). All methods except `"historical"` add the conditional mean to both signed risk measures.
+`"fhs"` filters innovations by conditional volatility. `"historical"` uses raw returns directly. Both use the previous 1,000 observations by default and leave the initial window as NaN. For forecasts and rolling backtests, the default window is capped at the available fitted history. In-sample parameters still use the full fit. Other choices are `"normal"`, unit-variance Student-t (`"t"`, optional `df > 2`) and `"empirical"` (default, all fitted standardized innovations). All methods except `"historical"` add the conditional mean to both signed risk measures.
 
 Fitted models also support simulation, volatility impulse responses and residual diagnostics.
 
